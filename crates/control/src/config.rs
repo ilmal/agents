@@ -30,6 +30,14 @@ pub struct Config {
     pub guard: Option<GuardConfig>,
     /// Who may call the API.
     pub callers: Vec<CallerConfig>,
+    /// Delete a finished agent's pod, `ServiceAccount` and `NetworkPolicy` this
+    /// long after its result arrived (its logs go with the pod).
+    #[serde(default = "default_reap_after")]
+    pub reap_after_secs: u32,
+}
+
+fn default_reap_after() -> u32 {
+    600
 }
 
 /// How spawns reach the cluster.

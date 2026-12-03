@@ -23,6 +23,9 @@ pub enum StoreError {
     /// Migration.
     #[error("migration: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
+    /// The database schema doesn't match this build.
+    #[error("schema: {0}")]
+    Schema(String),
     /// Stored JSON didn't parse.
     #[error("stored json: {0}")]
     Json(#[from] serde_json::Error),
@@ -94,6 +97,26 @@ pub struct AgentRow {
     /// Last heartbeat from the agent, if any.
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_heartbeat: Option<OffsetDateTime>,
+    /// When the result arrived, if it has.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+    /// A stall alert is open (no heartbeat for too long).
+    pub stalled: bool,
+    /// What it has used through the gateway.
+    pub usage: AgentUsage,
+}
+
+/// One agent's use of the gateway.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct AgentUsage {
+    /// Model calls.
+    pub llm_calls: i64,
+    /// Model tokens, including reservations for calls in flight.
+    pub llm_tokens: i64,
+    /// Tool calls the gateway saw, allowed or not.
+    pub tool_calls: i64,
+    /// Of those, denied by a layer or an approval check.
+    pub tool_denies: i64,
 }
 
 /// An approval row.
@@ -135,11 +158,47 @@ fn now_rfc3339() -> String {
 }
 
 impl Store {
-    /// Connect and run migrations.
+    /// Connect as the app role and check that the schema matches this
+    /// build. Never migrates: the app role must not create (and so own)
+    /// tables, or the INSERT-only audit grant would mean nothing.
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
-        let pool = PgPoolOptions::new().max_connections(10).connect(url).await?;
-        MIGRATOR.run(&pool).await?;
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect(url)
+            .await?;
+        let applied: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| StoreError::Schema(format!("cannot read migration state ({e}); run `agents-control migrate` as the database owner")))?;
+        for m in MIGRATOR.iter() {
+            match applied.iter().find(|(v, _)| *v == m.version) {
+                None => {
+                    return Err(StoreError::Schema(format!(
+                        "migration {} ({}) is not applied; run `agents-control migrate` as the database owner",
+                        m.version, m.description
+                    )));
+                }
+                Some((_, sum)) if sum.as_slice() != &*m.checksum => {
+                    return Err(StoreError::Schema(format!(
+                        "migration {} was changed after it was applied",
+                        m.version
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
         Ok(Self { pool })
+    }
+
+    /// Apply pending migrations. Run with the database owner's URL.
+    pub async fn migrate(owner_url: &str) -> Result<(), StoreError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(owner_url)
+            .await?;
+        MIGRATOR.run(&pool).await?;
+        pool.close().await;
+        Ok(())
     }
 
     /// Counters for L1.
@@ -372,8 +431,258 @@ impl Store {
     }
 }
 
-const AGENT_SELECT_ONE: &str = "SELECT id, template_id, template_version, tier, caller, status, request, granted, created_at, last_heartbeat FROM agents WHERE id = $1";
-const AGENT_SELECT_MANY: &str = "SELECT id, template_id, template_version, tier, caller, status, request, granted, created_at, last_heartbeat FROM agents WHERE ($1::text IS NULL OR caller = $1) ORDER BY created_at DESC LIMIT $2";
+/// A tool call the gateway recorded.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCallRow {
+    /// When.
+    pub at: String,
+    /// Tool.
+    pub tool: String,
+    /// Arguments.
+    pub args: serde_json::Value,
+    /// `allow`, `deny:l1`, `deny:l2`, `park`, `error`.
+    pub outcome: String,
+}
+
+impl Store {
+    /// Record a tool call and its outcome.
+    pub async fn record_tool_call(
+        &self,
+        agent: &str,
+        tool: &str,
+        args: &serde_json::Value,
+        outcome: &str,
+        approval: Option<i64>,
+    ) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO tool_calls (agent_id, tool, args, outcome, approval_id) VALUES ($1,$2,$3,$4,$5)")
+            .bind(agent)
+            .bind(tool)
+            .bind(args)
+            .bind(outcome)
+            .bind(approval)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The agent's most recent tool calls, newest first.
+    pub async fn recent_tool_calls(
+        &self,
+        agent: &str,
+        n: i64,
+    ) -> Result<Vec<ToolCallRow>, StoreError> {
+        let rows = sqlx::query("SELECT at, tool, args, outcome FROM tool_calls WHERE agent_id = $1 ORDER BY id DESC LIMIT $2")
+            .bind(agent)
+            .bind(n)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|r| {
+                let at: OffsetDateTime = r.try_get("at")?;
+                Ok(ToolCallRow {
+                    at: at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap_or_default(),
+                    tool: r.try_get("tool")?,
+                    args: r.try_get("args")?,
+                    outcome: r.try_get("outcome")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Use an approved tool call exactly once: same agent, tool and
+    /// arguments as approved, not used before. Returns whether it matched.
+    pub async fn consume_tool_approval(
+        &self,
+        id: i64,
+        agent: &str,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<bool, StoreError> {
+        let n = sqlx::query(
+            "UPDATE approvals SET consumed_at = now()
+             WHERE id = $1 AND agent_id = $2 AND kind = 'tool' AND tool = $3 AND args = $4
+               AND decision = 'approved' AND consumed_at IS NULL",
+        )
+        .bind(id)
+        .bind(agent)
+        .bind(tool)
+        .bind(args)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    /// One approval, for the agent that owns it.
+    pub async fn approval_for(
+        &self,
+        id: i64,
+        agent: &str,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
+        let r = sqlx::query(
+            "SELECT id, agent_id, kind, tool, args, level, reason, created_at, decision, decided_by
+             FROM approvals WHERE id = $1 AND agent_id = $2",
+        )
+        .bind(id)
+        .bind(agent)
+        .fetch_optional(&self.pool)
+        .await?;
+        r.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Reserve `tokens` of the agent's model budget. Atomic: concurrent
+    /// calls can't overshoot. Returns false when the budget would be exceeded.
+    pub async fn reserve_tokens(
+        &self,
+        agent: &str,
+        tokens: i64,
+        budget: i64,
+    ) -> Result<bool, StoreError> {
+        sqlx::query("INSERT INTO llm_usage (agent_id) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(agent)
+            .execute(&self.pool)
+            .await?;
+        let n = sqlx::query("UPDATE llm_usage SET tokens = tokens + $2, updated_at = now() WHERE agent_id = $1 AND tokens + $2 <= $3")
+            .bind(agent)
+            .bind(tokens)
+            .bind(budget)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n == 1)
+    }
+
+    /// Replace a reservation with what the call actually used.
+    pub async fn settle_tokens(
+        &self,
+        agent: &str,
+        reserved: i64,
+        used: i64,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE llm_usage SET tokens = GREATEST(tokens - $2 + $3, 0), calls = calls + 1, updated_at = now() WHERE agent_id = $1")
+            .bind(agent)
+            .bind(reserved)
+            .bind(used)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Tokens used (and reserved) so far.
+    pub async fn tokens_used(&self, agent: &str) -> Result<i64, StoreError> {
+        let n: Option<i64> = sqlx::query_scalar("SELECT tokens FROM llm_usage WHERE agent_id = $1")
+            .bind(agent)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(n.unwrap_or(0))
+    }
+
+    /// Mark the agent alive now, and clear a stall alert if one was raised.
+    /// Returns whether a stall alert was cleared.
+    pub async fn heartbeat(&self, agent: &str) -> Result<bool, StoreError> {
+        let cleared: Option<bool> = sqlx::query_scalar(
+            "UPDATE agents SET last_heartbeat = now(), stall_alerted_at = NULL
+             WHERE id = $1 RETURNING (SELECT stall_alerted_at IS NOT NULL FROM agents WHERE id = $1)",
+        )
+        .bind(agent)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(cleared.unwrap_or(false))
+    }
+
+    /// Store the agent's result and move it from running to done, once.
+    pub async fn finish(
+        &self,
+        agent: &str,
+        result: &serde_json::Value,
+    ) -> Result<bool, StoreError> {
+        let n = sqlx::query(
+            "UPDATE agents SET result = $2, status = 'done', finished_at = now(), updated_at = now()
+             WHERE id = $1 AND status = 'running'",
+        )
+        .bind(agent)
+        .bind(result)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    /// The stored result, if any.
+    pub async fn result(&self, agent: &str) -> Result<Option<serde_json::Value>, StoreError> {
+        let r: Option<Option<serde_json::Value>> =
+            sqlx::query_scalar("SELECT result FROM agents WHERE id = $1")
+                .bind(agent)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(r.flatten())
+    }
+
+    /// Agents that finished more than `after_secs` ago and still have objects
+    /// in the cluster.
+    pub async fn reapable(&self, after_secs: u32) -> Result<Vec<String>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id FROM agents WHERE status = 'done' AND reaped_at IS NULL
+               AND finished_at < now() - ($1::float8 * interval '1 second') ORDER BY finished_at LIMIT 100",
+        )
+        .bind(f64::from(after_secs))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|r| r.try_get("id").map_err(StoreError::from)).collect()
+    }
+
+    /// Record that an agent's cluster objects are gone.
+    pub async fn mark_reaped(&self, agent: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE agents SET reaped_at = now() WHERE id = $1").bind(agent).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// When an agent's objects were deleted after it finished, if they were.
+    pub async fn reaped_at(&self, agent: &str) -> Result<Option<OffsetDateTime>, StoreError> {
+        let r = sqlx::query("SELECT reaped_at FROM agents WHERE id = $1").bind(agent).fetch_optional(&self.pool).await?;
+        Ok(match r {
+            Some(r) => r.try_get("reaped_at")?,
+            None => None,
+        })
+    }
+
+    /// Running agents silent for longer than `after_secs` that haven't been
+    /// flagged yet. Flags them in the same statement, so two gateway
+    /// replicas never alert twice for one stall.
+    pub async fn flag_stalled(
+        &self,
+        after_secs: u32,
+    ) -> Result<Vec<(String, Option<OffsetDateTime>)>, StoreError> {
+        let rows = sqlx::query(
+            "UPDATE agents SET stall_alerted_at = now()
+             WHERE status = 'running' AND stall_alerted_at IS NULL
+               AND COALESCE(last_heartbeat, updated_at) < now() - ($1::float8 * interval '1 second')
+             RETURNING id, last_heartbeat",
+        )
+        .bind(f64::from(after_secs))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("id")?, r.try_get("last_heartbeat")?)))
+            .collect()
+    }
+}
+
+/// The agent columns plus gateway usage; a macro so the queries stay `&'static str`.
+macro_rules! agent_select {
+    ($tail:literal) => {
+        concat!("SELECT a.id, a.template_id, a.template_version, a.tier, a.caller, a.status, a.request, a.granted, a.created_at, a.last_heartbeat,
+        a.finished_at, a.stall_alerted_at IS NOT NULL AS stalled,
+        COALESCE(u.calls, 0) AS llm_calls, COALESCE(u.tokens, 0) AS llm_tokens,
+        (SELECT count(*) FROM tool_calls t WHERE t.agent_id = a.id) AS tool_calls,
+        (SELECT count(*) FROM tool_calls t WHERE t.agent_id = a.id AND t.outcome LIKE 'deny%') AS tool_denies
+    FROM agents a LEFT JOIN llm_usage u ON u.agent_id = a.id", $tail)
+    };
+}
+const AGENT_SELECT_ONE: &str = agent_select!(" WHERE a.id = $1");
+const AGENT_SELECT_MANY: &str = agent_select!(" WHERE ($1::text IS NULL OR a.caller = $1) ORDER BY a.created_at DESC LIMIT $2");
 
 fn row_to_entry(r: &sqlx::postgres::PgRow) -> Result<Entry, StoreError> {
     let seq: i64 = r.try_get("seq")?;
@@ -402,6 +711,14 @@ fn row_to_agent(r: &sqlx::postgres::PgRow) -> Result<AgentRow, StoreError> {
         granted: r.try_get("granted")?,
         created_at: r.try_get("created_at")?,
         last_heartbeat: r.try_get("last_heartbeat")?,
+        finished_at: r.try_get("finished_at")?,
+        stalled: r.try_get("stalled")?,
+        usage: AgentUsage {
+            llm_calls: r.try_get("llm_calls")?,
+            llm_tokens: r.try_get("llm_tokens")?,
+            tool_calls: r.try_get("tool_calls")?,
+            tool_denies: r.try_get("tool_denies")?,
+        },
     })
 }
 

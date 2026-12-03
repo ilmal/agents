@@ -10,6 +10,10 @@ publish.workspace = true
 name = "agents-control"
 path = "src/bin/control.rs"
 
+[[bin]]
+name = "agents-gateway"
+path = "src/bin/gateway.rs"
+
 [dependencies]
 agents-core = { path = "../core" }
 axum = "0.8.9"

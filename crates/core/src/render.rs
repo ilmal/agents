@@ -9,9 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, EmptyDirVolumeSource, EnvVar, PodSecurityContext, PodSpec,
-    ProjectedVolumeSource, ResourceRequirements, SeccompProfile, SecurityContext, ServiceAccount,
-    ServiceAccountTokenProjection, Volume, VolumeMount, VolumeProjection,
+    Capabilities, Container, EmptyDirVolumeSource, EnvVar, LocalObjectReference,
+    PodSecurityContext, PodSpec, ProjectedVolumeSource, ResourceRequirements, SeccompProfile,
+    SecurityContext, ServiceAccount, ServiceAccountTokenProjection, Volume, VolumeMount,
+    VolumeProjection,
 };
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::api::networking::v1::{
@@ -64,6 +65,10 @@ pub struct RenderConfig {
     /// Node labels agent pods must land on.
     #[serde(default)]
     pub node_selector: BTreeMap<String, String>,
+    /// Image pull secrets (names in the agent namespace) for a private
+    /// registry. Only the kubelet reads them; nothing is mounted in the pod.
+    #[serde(default)]
+    pub image_pull_secrets: Vec<String>,
     /// Named egress targets. A template naming anything else fails to render.
     pub egress: BTreeMap<EgressTarget, EgressPeer>,
     /// Target that serves the tool gateway; always allowed.
@@ -224,6 +229,12 @@ pub fn render(
                 Runtime::Standard => None,
             },
             node_selector: (!cfg.node_selector.is_empty()).then(|| cfg.node_selector.clone()),
+            image_pull_secrets: (!cfg.image_pull_secrets.is_empty()).then(|| {
+                cfg.image_pull_secrets
+                    .iter()
+                    .map(|n| LocalObjectReference { name: n.clone() })
+                    .collect()
+            }),
             security_context: Some(PodSecurityContext {
                 run_as_non_root: Some(true),
                 run_as_user: Some(AGENT_UID),
@@ -324,7 +335,12 @@ mod tests {
         RenderConfig {
             namespace: "agents-exec".into(),
             node_selector: [("kubernetes.io/hostname".to_owned(), "worker-1".to_owned())].into(),
-            egress: [(t("tool-gateway"), peer("agents-control", "gateway", 8080)), (t("llm-api"), peer("llm", "router", 8000))].into(),
+            image_pull_secrets: vec!["regcred".into()],
+            egress: [
+                (t("tool-gateway"), peer("agents-control", "gateway", 8080)),
+                (t("llm-api"), peer("llm", "router", 8000)),
+            ]
+            .into(),
             gateway_target: t("tool-gateway"),
             gateway_url: "http://gateway.agents-control.svc:8080".into(),
             token_audience: "tool-gateway".into(),
@@ -449,7 +465,19 @@ mod tests {
         let r = rendered();
         let s = spec(&r);
         assert_eq!(s.restart_policy.as_deref(), Some("Never"));
-        assert_eq!(s.node_selector.as_ref().and_then(|m| m.get("kubernetes.io/hostname")).map(String::as_str), Some("worker-1"));
+        assert_eq!(
+            s.node_selector
+                .as_ref()
+                .and_then(|m| m.get("kubernetes.io/hostname"))
+                .map(String::as_str),
+            Some("worker-1")
+        );
+        assert_eq!(
+            s.image_pull_secrets
+                .as_ref()
+                .map(|v| v.iter().map(|r| r.name.as_str()).collect::<Vec<_>>()),
+            Some(vec!["regcred"])
+        );
         assert_eq!(r.pod.metadata.namespace.as_deref(), Some("agents-exec"));
     }
 }

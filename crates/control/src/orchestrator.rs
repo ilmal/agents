@@ -254,9 +254,32 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Whether `who` may see everything or only its own agents.
+    /// Delete the cluster objects of agents that finished more than
+    /// `after_secs` ago. The row, result and audit trail stay. Returns how many
+    /// were reaped; a failed delete is audited and retried next sweep.
+    pub async fn reap(&self, after_secs: u32) -> Result<usize, OrchestratorError> {
+        let mut n = 0;
+        for id in self.store.reapable(after_secs).await? {
+            let Ok(agent) = AgentId::new(id.clone()) else { continue };
+            match self.spawner.delete(&object_name(&agent)).await {
+                Ok(()) => {
+                    self.store.mark_reaped(&id).await?;
+                    self.store.audit("control", Some(&id), "agent.reaped", json!({ "objects": ["Pod", "ServiceAccount", "NetworkPolicy"] })).await?;
+                    n += 1;
+                }
+                Err(e) => {
+                    self.store.audit("control", Some(&id), "agent.reap_failed", json!({ "error": e.to_string() })).await?;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// Whether `who` may see everything or only its own agents: operators
+    /// (`spawn:*`) and read-only viewers (`read:all`), never MCP callers.
     #[must_use]
     pub fn sees_all(who: &CallerConfig) -> bool {
-        who.kind != agents_core::model::CallerKind::Mcp && who.scopes.contains(&Scope::SpawnAny)
+        who.kind != agents_core::model::CallerKind::Mcp
+            && (who.scopes.contains(&Scope::SpawnAny) || who.scopes.contains(&Scope::ReadAll))
     }
 }

@@ -4,10 +4,12 @@ bind: 0.0.0.0:8080
 database_url_file: /secrets/database-url
 templates_dir: /config/templates
 spawner: dry-run            # kube | dry-run
+reap_after_secs: 600        # delete a finished agent's pod, SA and NetworkPolicy this long after its result
 
 render:
   namespace: agents-exec
   node_selector: {}         # e.g. { node-role.example/agents: "true" }
+  image_pull_secrets: []    # pull secrets in the agent namespace, for a private registry
   gateway_target: tool-gateway
   gateway_url: http://gateway.agents-control.svc:8080
   token_audience: tool-gateway

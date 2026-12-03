@@ -1,4 +1,5 @@
 //! `agents-control CONFIG.yaml`: start the control plane.
+//! `agents-control migrate OWNER_URL_FILE`: apply migrations as the owner.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,7 +28,20 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let path: PathBuf = std::env::args_os().nth(1).map_or_else(|| "/config/control.yaml".into(), PathBuf::from);
+    // `agents-control migrate OWNER_URL_FILE`: apply migrations as the
+    // database owner, then exit. The server itself never migrates.
+    if std::env::args().nth(1).as_deref() == Some("migrate") {
+        let file: PathBuf = std::env::args_os()
+            .nth(2)
+            .map_or_else(|| "/secrets/owner-database-url".into(), PathBuf::from);
+        let url = std::fs::read_to_string(&file)?.trim().to_owned();
+        Store::migrate(&url).await?;
+        tracing::info!("migrations applied");
+        return Ok(());
+    }
+    let path: PathBuf = std::env::args_os()
+        .nth(1)
+        .map_or_else(|| "/config/control.yaml".into(), PathBuf::from);
     let cfg = Config::load(&path)?;
     let templates = load_templates(&cfg.templates_dir)?;
     let db_url = std::fs::read_to_string(&cfg.database_url_file)?.trim().to_owned();
@@ -52,6 +66,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let orch = Arc::new(Orchestrator { store, templates, render: cfg.render.clone(), spawner, guard, cluster });
     let bind = cfg.bind.clone();
+    let (reaper, reap_after) = (orch.clone(), cfg.reap_after_secs);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            match reaper.reap(reap_after).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(reaped = n, "deleted finished agents' objects"),
+                Err(e) => tracing::warn!(error = %e, "reap sweep failed"),
+            }
+        }
+    });
     let app = router(AppState { orch, cfg: Arc::new(cfg) });
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(%bind, "listening");

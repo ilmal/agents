@@ -1,0 +1,714 @@
+//! The tool gateway: the only network destination an agent pod has.
+//!
+//! An agent authenticates with its projected `ServiceAccount` token (audience
+//! `tool-gateway`), checked through the Kubernetes `TokenReview` API. Every
+//! request then re-reads the agent's status, so a killed agent is refused at
+//! once. The gateway holds the real credentials; the pod never sees them,
+//! and nothing the agent sends is forwarded as a credential or a URL.
+//!
+//! - `POST /v1/llm`: a model call. Only known fields pass; the model is
+//!   allowlisted; tokens are reserved against the agent's budget before the
+//!   call. An exhausted budget refuses calls and raises an alert; it never
+//!   stops the agent.
+//! - `POST /v1/tools/{name}`: a tool call. The tool must be in the
+//!   template; its sensitivity decides L1 only, L1 + L2, or L1 + L2 + a
+//!   person. A parked call can be retried with its `approval_id` once a
+//!   person approves it, with exactly the approved arguments, once.
+//! - `GET /v1/approvals/{id}`: poll a parked call.
+//! - `POST /v1/result`: the agent's result; moves it to `done`, once.
+//! - `GET /v1/task`: the task, the template's purpose and its tools. The
+//!   task never appears in the pod spec, so this is how the agent learns it.
+//! - `POST /v1/heartbeat`: liveness. Every call also counts as one.
+//!
+//! A background task raises stall alerts for agents that go quiet. Alerts
+//! only: the pod is never touched.
+
+#![allow(clippy::many_single_char_names)] // g = gateway, a = agent, b = body throughout the handlers
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agents_core::guard::{Outcome, combine};
+use agents_core::ids::{AgentId, TemplateId, ToolName};
+use agents_core::model::Template;
+use agents_core::render::object_name;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as UrlPath, State};
+use axum::http::StatusCode;
+use axum::http::request::Parts;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::config::GuardConfig;
+use crate::guard_client::Guard;
+use crate::store::{Store, StoreError};
+
+/// Largest request body an agent may send.
+const MAX_BODY: usize = 256 * 1024;
+/// Largest tool-argument object.
+const MAX_ARGS: usize = 64 * 1024;
+/// Largest response the gateway reads from an upstream.
+const MAX_UPSTREAM: usize = 2 * 1024 * 1024;
+/// How many earlier tool calls the guard sees.
+const GUARD_WINDOW: i64 = 10;
+/// How long a successful token review is reused.
+const TOKEN_CACHE: Duration = Duration::from_secs(60);
+/// Request fields an agent may set on a model call. Everything else is refused.
+const LLM_FIELDS: &[&str] = &["messages", "system", "max_tokens", "temperature", "stop", "model"];
+
+// ---------- config ----------
+
+/// Gateway config file. Private, like the control plane's.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayConfig {
+    /// Listen address.
+    pub bind: String,
+    /// Postgres URL (app role), read from this file.
+    pub database_url_file: PathBuf,
+    /// Same templates directory the control plane loads.
+    pub templates_dir: PathBuf,
+    /// Namespace agent pods run in; tokens from anywhere else are refused.
+    pub agent_namespace: String,
+    /// Audience the agents' projected tokens carry.
+    pub token_audience: String,
+    /// Judge for high and critical tool calls. Absent: those calls deny.
+    #[serde(default)]
+    pub guard: Option<GuardConfig>,
+    /// Model upstream. Absent: model calls are refused.
+    #[serde(default)]
+    pub llm: Option<LlmConfig>,
+    /// Token budgets.
+    pub budgets: Budgets,
+    /// Tool backends by name. A tool in a template with no backend here is refused.
+    #[serde(default)]
+    pub tools: BTreeMap<ToolName, ToolBackend>,
+    /// Seconds of silence before a running agent raises a stall alert.
+    #[serde(default = "default_stall")]
+    pub stall_after_secs: u32,
+}
+
+fn default_stall() -> u32 {
+    900
+}
+
+/// Model-token budgets per agent run.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budgets {
+    /// Default per run.
+    pub default_tokens: i64,
+    /// Overrides by template.
+    #[serde(default)]
+    pub per_template: BTreeMap<TemplateId, i64>,
+}
+
+/// How the key is presented upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyHeader {
+    /// `Authorization: Bearer <key>`.
+    Bearer,
+    /// `x-api-key: <key>`.
+    XApiKey,
+}
+
+/// The model upstream.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmConfig {
+    /// Full URL of the upstream endpoint.
+    pub url: String,
+    /// File holding the upstream key.
+    #[serde(default)]
+    pub api_key_file: Option<PathBuf>,
+    /// Headers that carry the key.
+    #[serde(default = "default_key_headers")]
+    pub key_headers: Vec<KeyHeader>,
+    /// Fixed extra headers (e.g. a source tag the upstream requires).
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Fields forced into every request body, overriding the agent's.
+    #[serde(default)]
+    pub set_fields: serde_json::Map<String, Value>,
+    /// Models an agent may ask for. Empty: the `model` field is refused.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Model used when the agent names none.
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Ceiling on `max_tokens` per call; also the default.
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: i64,
+    /// Per-call timeout.
+    #[serde(default = "default_llm_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_key_headers() -> Vec<KeyHeader> {
+    vec![KeyHeader::Bearer]
+}
+fn default_max_tokens() -> i64 {
+    4096
+}
+fn default_llm_timeout() -> u64 {
+    120
+}
+
+/// Where a tool's calls go.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ToolBackend {
+    /// Built in: returns the arguments. For demos and tests.
+    Echo,
+    /// POST `{agent_id, template_id, tool, arguments}` to a service.
+    Http {
+        /// Service URL.
+        url: String,
+        /// File with a key sent as `Authorization: Bearer`.
+        #[serde(default)]
+        api_key_file: Option<PathBuf>,
+        /// Per-call timeout.
+        #[serde(default = "default_tool_timeout")]
+        timeout_secs: u64,
+    },
+}
+
+fn default_tool_timeout() -> u64 {
+    30
+}
+
+impl GatewayConfig {
+    /// Read and parse.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let cfg: Self = serde_yaml_ng::from_str(&src).map_err(|e| format!("{}: {e}", path.display()))?;
+        if cfg.budgets.default_tokens <= 0 {
+            return Err("budgets.default_tokens must be positive".into());
+        }
+        Ok(cfg)
+    }
+}
+
+// ---------- identity ----------
+
+/// Checks an agent's bearer token and names the agent object it belongs to.
+pub enum Verifier {
+    /// `TokenReview` against the cluster.
+    Kube {
+        /// Client with `create tokenreviews`.
+        client: kube::Client,
+        /// Expected audience.
+        audience: String,
+        /// Expected namespace.
+        namespace: String,
+        /// sha256(token) → (object name, checked at).
+        cache: Mutex<HashMap<[u8; 32], (String, Instant)>>,
+    },
+    /// Fixed map of token → object name. Only constructible in code, for
+    /// tests; config can't select it.
+    Fixed(BTreeMap<String, String>),
+}
+
+impl Verifier {
+    /// Connect with in-cluster credentials.
+    pub async fn kube(audience: String, namespace: String) -> Result<Self, kube::Error> {
+        Ok(Self::Kube { client: kube::Client::try_default().await?, audience, namespace, cache: Mutex::new(HashMap::new()) })
+    }
+
+    /// The agent object name the token belongs to, or `None`.
+    async fn object_for(&self, token: &str) -> Option<String> {
+        match self {
+            Self::Fixed(m) => m.get(token).cloned(),
+            Self::Kube { client, audience, namespace, cache } => {
+                let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+                if let Ok(c) = cache.lock()
+                    && let Some((name, at)) = c.get(&key)
+                    && at.elapsed() < TOKEN_CACHE
+                {
+                    return Some(name.clone());
+                }
+                let name = review(client, token, audience, namespace).await?;
+                if let Ok(mut c) = cache.lock() {
+                    c.retain(|_, (_, at)| at.elapsed() < TOKEN_CACHE);
+                    c.insert(key, (name.clone(), Instant::now()));
+                }
+                Some(name)
+            }
+        }
+    }
+}
+
+async fn review(client: &kube::Client, token: &str, audience: &str, namespace: &str) -> Option<String> {
+    use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec};
+    let api: kube::Api<TokenReview> = kube::Api::all(client.clone());
+    let tr = TokenReview {
+        spec: TokenReviewSpec { token: Some(token.to_owned()), audiences: Some(vec![audience.to_owned()]) },
+        ..TokenReview::default()
+    };
+    let out = match api.create(&kube::api::PostParams::default(), &tr).await {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!(error = %e, "token review failed");
+            return None;
+        }
+    };
+    let st = out.status?;
+    if st.authenticated != Some(true) || !st.audiences.unwrap_or_default().iter().any(|a| a == audience) {
+        return None;
+    }
+    let user = st.user?;
+    let name = user.username?.strip_prefix(&format!("system:serviceaccount:{namespace}:"))?.to_owned();
+    // Bound tokens name their pod; it must be the agent's own pod.
+    let pod = user.extra.unwrap_or_default().remove("authentication.kubernetes.io/pod-name").unwrap_or_default();
+    (pod.len() == 1 && pod.first() == Some(&name)).then_some(name)
+}
+
+// ---------- state ----------
+
+/// Shared gateway state.
+pub struct Gateway {
+    /// Database (app role).
+    pub store: Store,
+    /// Templates, as the control plane loads them.
+    pub templates: BTreeMap<TemplateId, Template>,
+    /// Judge.
+    pub guard: Guard,
+    /// Token checker.
+    pub verifier: Verifier,
+    /// Config.
+    pub cfg: GatewayConfig,
+    /// Upstream model key, read at startup.
+    pub llm_key: Option<String>,
+    /// Tool keys by tool, read at startup.
+    pub tool_keys: BTreeMap<ToolName, String>,
+    /// Outbound HTTP.
+    pub http: reqwest::Client,
+}
+
+impl Gateway {
+    /// Build from config; reads key files.
+    pub fn new(store: Store, templates: BTreeMap<TemplateId, Template>, verifier: Verifier, cfg: GatewayConfig) -> std::io::Result<Self> {
+        let read = |p: &Path| std::fs::read_to_string(p).map(|s| s.trim().to_owned());
+        let llm_key = cfg.llm.as_ref().and_then(|l| l.api_key_file.as_deref()).map(read).transpose()?;
+        let mut tool_keys = BTreeMap::new();
+        for (name, b) in &cfg.tools {
+            if let ToolBackend::Http { api_key_file: Some(p), .. } = b {
+                tool_keys.insert(name.clone(), read(p)?);
+            }
+        }
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(std::io::Error::other)?;
+        Ok(Self { store, templates, guard: Guard::new(cfg.guard.clone())?, verifier, cfg, llm_key, tool_keys, http })
+    }
+
+    /// One pass of stall detection. Alerts only.
+    pub async fn check_stalls(&self) -> Result<usize, StoreError> {
+        let stalled = self.store.flag_stalled(self.cfg.stall_after_secs).await?;
+        for (id, last) in &stalled {
+            tracing::warn!(alert = "agent.stalled", agent = %id, silent_secs = self.cfg.stall_after_secs, "agent stalled: no calls or heartbeats");
+            self.store
+                .audit(
+                    "gateway",
+                    Some(id),
+                    "agent.stalled",
+                    json!({ "after_secs": self.cfg.stall_after_secs, "last_heartbeat": last.map(time::OffsetDateTime::unix_timestamp) }),
+                )
+                .await?;
+        }
+        Ok(stalled.len())
+    }
+}
+
+// ---------- auth ----------
+
+/// An authenticated, running agent.
+pub struct AgentCtx {
+    id: String,
+    template: Template,
+    task: Value,
+}
+
+fn err(code: StatusCode, msg: &str) -> Response {
+    (code, Json(json!({ "error": msg }))).into_response()
+}
+
+impl FromRequestParts<Arc<Gateway>> for AgentCtx {
+    type Rejection = Response;
+
+    #[allow(clippy::unused_async_trait_impl)] // the trait's signature is async
+    async fn from_request_parts(parts: &mut Parts, g: &Arc<Gateway>) -> Result<Self, Self::Rejection> {
+        let token = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
+        let object = g.verifier.object_for(token).await.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "token not accepted"))?;
+        // Resolve by matching the stored agent's object name, not by trusting a parse.
+        let id = object.strip_prefix("agent-").and_then(|s| AgentId::new(s).ok()).filter(|a| object_name(a) == object);
+        let id = id.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "token is not an agent's"))?;
+        let unavailable = |e: StoreError| {
+            tracing::error!(error = %e, "store");
+            err(StatusCode::SERVICE_UNAVAILABLE, "store unavailable")
+        };
+        // Every request re-reads status: a kill takes effect at once.
+        let row = g.store.agent(id.as_str()).await.map_err(unavailable)?.ok_or_else(|| err(StatusCode::FORBIDDEN, "unknown agent"))?;
+        if row.status != "running" {
+            return Err(err(StatusCode::FORBIDDEN, "agent is not running"));
+        }
+        let template = TemplateId::new(row.template_id.clone())
+            .ok()
+            .and_then(|t| g.templates.get(&t))
+            .filter(|t| i64::from(t.version) == i64::from(row.template_version))
+            .cloned()
+            .ok_or_else(|| err(StatusCode::FORBIDDEN, "template changed since spawn"))?;
+        if g.store.heartbeat(&row.id).await.map_err(unavailable)? {
+            let _ = g.store.audit("gateway", Some(&row.id), "agent.stall_cleared", json!({})).await;
+        }
+        let task = row.request.get("task_payload").cloned().unwrap_or(Value::Null);
+        Ok(Self { id: row.id, template, task })
+    }
+}
+
+// ---------- routes ----------
+
+/// Build the router.
+pub fn router(g: Arc<Gateway>) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/v1/heartbeat", post(heartbeat))
+        .route("/v1/task", get(task))
+        .route("/v1/llm", post(llm))
+        .route("/v1/tools/{name}", post(tool))
+        .route("/v1/approvals/{id}", get(approval))
+        .route("/v1/result", post(result))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(g)
+}
+
+fn store_err(e: &StoreError) -> Response {
+    tracing::error!(error = %e, "store");
+    err(StatusCode::SERVICE_UNAVAILABLE, "store unavailable")
+}
+
+async fn heartbeat(_a: AgentCtx) -> Response {
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn task(a: AgentCtx) -> Response {
+    let tools: Vec<Value> = a.template.tools.iter().map(|t| json!({ "name": t.name, "sensitivity": t.sensitivity })).collect();
+    Json(json!({ "agent_id": a.id, "template": a.template.id, "purpose": a.template.purpose, "task": a.task, "tools": tools }))
+        .into_response()
+}
+
+async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut resp = resp;
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() + chunk.len() > MAX_UPSTREAM {
+            return Err("upstream response too large".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Tokens a call reported, under the names common APIs use.
+fn tokens_used(v: &Value) -> Option<i64> {
+    let u = v.get("usage")?;
+    let n = |k: &str| u.get(k).and_then(Value::as_i64);
+    match (n("input_tokens").or_else(|| n("prompt_tokens")), n("output_tokens").or_else(|| n("completion_tokens"))) {
+        (Some(i), Some(o)) => Some(i.saturating_add(o)),
+        _ => n("total_tokens"),
+    }
+}
+
+/// Build the upstream body from the agent's: only known fields, the model
+/// allowlisted, `max_tokens` capped, forced fields last.
+fn llm_body(cfg: &LlmConfig, body: &Value) -> Result<(Value, i64), String> {
+    let obj = body.as_object().ok_or("body must be a JSON object")?;
+    if let Some(k) = obj.keys().find(|k| !LLM_FIELDS.contains(&k.as_str())) {
+        return Err(format!("field `{k}` is not allowed"));
+    }
+    let mut out = obj.clone();
+    match obj.get("model") {
+        Some(Value::String(m)) if cfg.models.iter().any(|x| x == m) => {}
+        Some(_) => return Err("model is not allowed".into()),
+        None => {
+            if let Some(d) = &cfg.default_model {
+                out.insert("model".into(), Value::String(d.clone()));
+            }
+        }
+    }
+    let max = match obj.get("max_tokens") {
+        None => cfg.max_tokens,
+        Some(v) => v.as_i64().filter(|n| *n > 0 && *n <= cfg.max_tokens).ok_or("max_tokens out of range")?,
+    };
+    out.insert("max_tokens".into(), json!(max));
+    for (k, v) in &cfg.set_fields {
+        out.insert(k.clone(), v.clone());
+    }
+    Ok((Value::Object(out), max))
+}
+
+async fn llm(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(body): Json<Value>) -> Response {
+    let Some(cfg) = g.cfg.llm.as_ref() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "no model upstream configured");
+    };
+    let (out, max) = match llm_body(cfg, &body) {
+        Ok(x) => x,
+        Err(m) => {
+            let _ = g.store.audit("gateway", Some(&a.id), "llm.refused", json!({ "reason": m })).await;
+            return err(StatusCode::BAD_REQUEST, &m);
+        }
+    };
+    // Reserve the worst case: the input (≈ bytes / 4) plus the full output.
+    let input_estimate = i64::try_from(out.to_string().len() / 4).unwrap_or(i64::MAX);
+    let reserve = input_estimate.saturating_add(max);
+    let budget = g.cfg.budgets.per_template.get(&a.template.id).copied().unwrap_or(g.cfg.budgets.default_tokens);
+    match g.store.reserve_tokens(&a.id, reserve, budget).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let used = g.store.tokens_used(&a.id).await.unwrap_or_default();
+            tracing::warn!(alert = "llm.budget_exhausted", agent = %a.id, used, budget, "model budget exhausted; call refused, agent left running");
+            let _ = g
+                .store
+                .audit("gateway", Some(&a.id), "llm.budget_exhausted", json!({ "used": used, "budget": budget, "asked": reserve }))
+                .await;
+            return err(StatusCode::TOO_MANY_REQUESTS, "model token budget exhausted");
+        }
+        Err(e) => return store_err(&e),
+    }
+    // A fresh request: nothing from the agent's headers goes upstream.
+    let mut rq = g.http.post(&cfg.url).timeout(Duration::from_secs(cfg.timeout_secs)).json(&out);
+    for (k, v) in &cfg.headers {
+        rq = rq.header(k, v);
+    }
+    if let Some(key) = &g.llm_key {
+        for h in &cfg.key_headers {
+            rq = match h {
+                KeyHeader::Bearer => rq.bearer_auth(key),
+                KeyHeader::XApiKey => rq.header("x-api-key", key),
+            };
+        }
+    }
+    let sent = rq.send().await;
+    let (status, raw) = match sent {
+        Ok(r) => {
+            let s = r.status();
+            match read_capped(r).await {
+                Ok(b) => (s, b),
+                Err(m) => (StatusCode::BAD_GATEWAY, m.into_bytes()),
+            }
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string().into_bytes()),
+    };
+    let parsed: Option<Value> = serde_json::from_slice(&raw).ok();
+    // Unreported usage is charged at the reservation: fail toward the budget.
+    let used = if status.is_success() { parsed.as_ref().and_then(tokens_used).unwrap_or(reserve) } else { 0 };
+    if let Err(e) = g.store.settle_tokens(&a.id, reserve, used).await {
+        return store_err(&e);
+    }
+    let _ = g.store.audit("gateway", Some(&a.id), "llm.call", json!({ "status": status.as_u16(), "tokens": used })).await;
+    match (status.is_success(), parsed) {
+        (true, Some(v)) => Json(v).into_response(),
+        (true, None) => err(StatusCode::BAD_GATEWAY, "upstream reply was not JSON"),
+        (false, _) => err(StatusCode::BAD_GATEWAY, &format!("upstream answered {}", status.as_u16())),
+    }
+}
+
+/// A tool call.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolBody {
+    arguments: Value,
+    #[serde(default)]
+    approval_id: Option<i64>,
+}
+
+#[allow(clippy::too_many_lines)] // one linear decision path; splitting hides the order of checks
+async fn tool(State(g): State<Arc<Gateway>>, a: AgentCtx, UrlPath(name): UrlPath<String>, Json(b): Json<ToolBody>) -> Response {
+    let deny = |outcome: &'static str, code: StatusCode, reason: String, args: Value| {
+        let g = g.clone();
+        let (id, name) = (a.id.clone(), name.clone());
+        async move {
+            let _ = g.store.record_tool_call(&id, &name, &args, outcome, None).await;
+            let _ = g.store.audit("gateway", Some(&id), "tool.deny", json!({ "tool": name, "layer": outcome, "reason": reason })).await;
+            (code, Json(json!({ "result": "denied", "reason": reason }))).into_response()
+        }
+    };
+    // L1: the tool is in the template, has a backend, and the arguments are a bounded object.
+    let grant = ToolName::new(name.clone()).ok().and_then(|t| a.template.tools.iter().find(|x| x.name == t).cloned());
+    let Some(grant) = grant else {
+        return deny("deny:l1", StatusCode::FORBIDDEN, "tool is not in this agent's template".into(), b.arguments).await;
+    };
+    let Some(backend) = g.cfg.tools.get(&grant.name).cloned() else {
+        return deny("deny:l1", StatusCode::FORBIDDEN, "tool has no backend configured".into(), b.arguments).await;
+    };
+    if !b.arguments.is_object() || b.arguments.to_string().len() > MAX_ARGS {
+        return deny("deny:l1", StatusCode::BAD_REQUEST, "arguments must be an object of at most 64 KB".into(), b.arguments).await;
+    }
+
+    if let Some(approval) = b.approval_id {
+        return match g.store.consume_tool_approval(approval, &a.id, &name, &b.arguments).await {
+            Ok(true) => {
+                let _ = g.store.audit("gateway", Some(&a.id), "tool.approved_use", json!({ "tool": name, "approval": approval })).await;
+                execute(&g, &a, &name, &backend, b.arguments, Some(approval)).await
+            }
+            Ok(false) => {
+                deny(
+                    "deny:approval",
+                    StatusCode::FORBIDDEN,
+                    "approval is not approved, already used, or for other arguments".into(),
+                    b.arguments,
+                )
+                .await
+            }
+            Err(e) => store_err(&e),
+        };
+    }
+
+    // L2 for high and critical; a person for critical.
+    let level = grant.sensitivity;
+    let l2 = if level.needs_semantic_check() {
+        let recent = match g.store.recent_tool_calls(&a.id, GUARD_WINDOW).await {
+            Ok(r) => r.into_iter().map(|c| serde_json::to_value(c).unwrap_or_default()).collect::<Vec<_>>(),
+            Err(e) => return store_err(&e),
+        };
+        let r = g.guard.judge_tool(&a.template, &a.task, &name, &b.arguments, &recent).await;
+        let _ = g
+            .store
+            .audit(
+                "guard",
+                Some(&a.id),
+                "tool.l2",
+                match &r {
+                    Ok(x) => json!({ "tool": name, "verdict": x.verdict, "reason": x.reason }),
+                    Err(e) => json!({ "tool": name, "failure": e.to_string() }),
+                },
+            )
+            .await;
+        Some(r)
+    } else {
+        None
+    };
+    match combine(true, level, l2) {
+        Outcome::Deny { reason } => deny("deny:l2", StatusCode::FORBIDDEN, reason, b.arguments).await,
+        Outcome::Park { reason } => {
+            let id = match g.store.insert_approval(&a.id, "tool", Some(&name), &b.arguments, level.as_str(), &reason).await {
+                Ok(id) => id,
+                Err(e) => return store_err(&e),
+            };
+            let _ = g.store.record_tool_call(&a.id, &name, &b.arguments, "park", Some(id)).await;
+            let _ = g.store.audit("gateway", Some(&a.id), "tool.park", json!({ "tool": name, "approval": id, "reason": reason })).await;
+            (StatusCode::ACCEPTED, Json(json!({ "result": "parked", "approval_id": id, "reason": reason }))).into_response()
+        }
+        Outcome::Allow => execute(&g, &a, &name, &backend, b.arguments, None).await,
+    }
+}
+
+async fn execute(g: &Arc<Gateway>, a: &AgentCtx, name: &str, backend: &ToolBackend, args: Value, approval: Option<i64>) -> Response {
+    let out: Result<Value, String> = match backend {
+        ToolBackend::Echo => Ok(args.clone()),
+        ToolBackend::Http { url, timeout_secs, .. } => {
+            let mut rq = g
+                .http
+                .post(url)
+                .timeout(Duration::from_secs(*timeout_secs))
+                .json(&json!({ "agent_id": a.id, "template_id": a.template.id, "tool": name, "arguments": args }));
+            if let Some(k) = ToolName::new(name).ok().and_then(|t| g.tool_keys.get(&t)) {
+                rq = rq.bearer_auth(k);
+            }
+            match rq.send().await {
+                Ok(r) if r.status().is_success() => {
+                    read_capped(r).await.and_then(|b| serde_json::from_slice(&b).map_err(|_| "backend reply was not JSON".into()))
+                }
+                Ok(r) => Err(format!("backend answered {}", r.status().as_u16())),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    };
+    let outcome = if out.is_ok() { "allow" } else { "error" };
+    let _ = g.store.record_tool_call(&a.id, name, &args, outcome, approval).await;
+    let _ = g.store.audit("gateway", Some(&a.id), "tool.call", json!({ "tool": name, "ok": out.is_ok(), "approval": approval })).await;
+    match out {
+        Ok(v) => Json(json!({ "result": "ok", "output": v })).into_response(),
+        Err(m) => err(StatusCode::BAD_GATEWAY, &m),
+    }
+}
+
+async fn approval(State(g): State<Arc<Gateway>>, a: AgentCtx, UrlPath(id): UrlPath<i64>) -> Response {
+    match g.store.approval_for(id, &a.id).await {
+        Ok(Some(r)) => Json(json!({ "approval_id": r.id, "tool": r.tool, "decision": r.decision })).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "not found"),
+        Err(e) => store_err(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResultBody {
+    result: Value,
+}
+
+async fn result(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(b): Json<ResultBody>) -> Response {
+    let text = b.result.to_string();
+    match g.store.finish(&a.id, &b.result).await {
+        Ok(true) => {
+            let _ = g
+                .store
+                .audit(
+                    "gateway",
+                    Some(&a.id),
+                    "agent.result",
+                    json!({ "bytes": text.len(), "sha256": hex::encode(Sha256::digest(text.as_bytes())) }),
+                )
+                .await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Ok(false) => err(StatusCode::CONFLICT, "result already recorded"),
+        Err(e) => store_err(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> LlmConfig {
+        serde_yaml_ng::from_str(
+            "url: http://u\nmodels: [small]\ndefault_model: small\nmax_tokens: 1000\nset_fields: { client_id: agents }\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn llm_body_keeps_known_fields_and_forces_the_rest() {
+        let (b, max) = llm_body(&cfg(), &json!({"messages": [{"role": "user", "content": "hi"}]})).unwrap();
+        assert_eq!(b["model"], "small");
+        assert_eq!(b["client_id"], "agents");
+        assert_eq!(max, 1000);
+    }
+
+    #[test]
+    fn llm_body_refuses_what_it_does_not_know() {
+        assert!(llm_body(&cfg(), &json!({"messages": [], "client_id": "evil"})).is_err());
+        assert!(llm_body(&cfg(), &json!({"messages": [], "model": "huge"})).is_err());
+        assert!(llm_body(&cfg(), &json!({"messages": [], "max_tokens": 5000})).is_err());
+        assert!(llm_body(&cfg(), &json!({"messages": [], "max_tokens": 0})).is_err());
+        assert!(llm_body(&cfg(), &json!([1, 2])).is_err());
+    }
+
+    #[test]
+    fn usage_is_read_under_either_naming() {
+        assert_eq!(tokens_used(&json!({"usage": {"input_tokens": 3, "output_tokens": 4}})), Some(7));
+        assert_eq!(tokens_used(&json!({"usage": {"prompt_tokens": 3, "completion_tokens": 5}})), Some(8));
+        assert_eq!(tokens_used(&json!({"usage": {"total_tokens": 9}})), Some(9));
+        assert_eq!(tokens_used(&json!({})), None);
+    }
+}

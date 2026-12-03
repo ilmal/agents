@@ -157,11 +157,17 @@ docker run -d --rm --name pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55439:5432 p
 AGENTS_TEST_PG=postgres://postgres:test@127.0.0.1:55439/postgres cargo test
 
 # images
-docker build --target control -t agents-control .
-docker build --target site    -t agents-site .
+docker build --target control -t agents-control .   # also runs `migrate`
+docker build --target gateway -t agents-gateway .
+docker build --target runner  -t agents-runner  .   # what runs inside an agent pod
+docker build --target site    -t agents-site    .
 ```
 
-Start from [`examples/control.yaml`](examples/control.yaml) for config. Set
+Start from [`examples/control.yaml`](examples/control.yaml) and
+[`examples/gateway.yaml`](examples/gateway.yaml) for config. The schema is
+applied by the database owner (`agents-control migrate`), then
+[`deploy/roles.sql`](deploy/roles.sql) grants the app role what it needs; the
+app refuses to start on an unmigrated database. Set
 `spawner: dry-run` to see the Kubernetes objects each spawn would create
 without touching a cluster. Real configs, templates and tokens stay private:
 keep them in your cluster, not in a fork of this repo.
@@ -173,11 +179,24 @@ All routes except `/healthz` need `Authorization: Bearer <token>`.
 | Route | |
 |---|---|
 | `POST /v1/spawn` | `{template_id, task_payload, callback_url?, requested_capabilities?}` → spawned, parked or denied |
-| `GET /v1/agents`, `GET /v1/agents/{id}` | Your agents (operators: all), with their audit trail |
+| `GET /v1/agents`, `GET /v1/agents/{id}` | Your agents (operators and `read:all`: all), with usage (model calls and tokens, tool calls and denies) and their audit trail |
 | `POST /v1/agents/{id}/kill` | Delete the pod, void its token |
 | `GET /v1/approvals`, `POST /v1/approvals/{id}` | Parked items; `{approve: bool}` |
 | `GET /v1/audit`, `GET /v1/audit/verify` | Operators only |
 | `GET /v1/templates` | Templates you may spawn |
+
+The tool gateway serves the agents. They authenticate with their projected
+token, which the gateway checks with a Kubernetes TokenReview (audience, the
+agent's ServiceAccount and pod) and against the agent's status on every call,
+so a kill takes effect immediately.
+
+| Gateway route | |
+|---|---|
+| `GET /v1/task` | The task payload, purpose and tool list. The task is never in the pod spec |
+| `POST /v1/llm` | A model call. The gateway adds the key, allowlists fields and models, caps `max_tokens`, and charges the agent's token budget (exhausted: `429` and an alert, never a kill) |
+| `POST /v1/tools/{name}` | `{arguments, approval_id?}`. Only tools in the template with a configured backend. Low and medium: L1; high: L1 + L2; critical: parked for a person, then usable once with the exact approved arguments |
+| `GET /v1/approvals/{id}` | Whether a parked call was decided |
+| `POST /v1/heartbeat`, `POST /v1/result` | Liveness, and the final result (once). A finished agent's pod, ServiceAccount and NetworkPolicy are deleted ten minutes later; its row and audit trail stay |
 
 ## Status
 
@@ -186,9 +205,10 @@ Early, built in the open. What exists today:
 - [x] **Core**: domain types, L1 policy with red-team tests, L1+L2 combination that fails closed, pod renderer, audit chain
 - [x] **Control plane**: API, orchestrator, judge client, Kubernetes spawner, Postgres store with an INSERT-only audit role
 - [x] **Site**: write-up for everyone, dashboard for operator networks
-- [ ] **Tool gateway**: the only path for model and tool calls, with per-agent budgets
+- [x] **Tool gateway**: the only path for model and tool calls, with per-agent token budgets, tool tiers and single-use approvals
+- [x] **Runner**: the program inside an agent pod; a model loop whose only door is the gateway
+- [x] **Heartbeat and stall alerts**, and cleanup of finished agents
 - [ ] **`agentsctl`**: kill, approve, deny, audit verify from the terminal
-- [ ] **Heartbeat and stall alerts**
 - [ ] **Pinned skill bundles**: skills checked out at a commit SHA, mounted read-only
 - [ ] **MCP door**: spawn from MCP clients, limited to an allowlist of templates per token
 - [ ] **gVisor**: sandboxed code execution
@@ -198,7 +218,8 @@ Early, built in the open. What exists today:
 | Path | What |
 |---|---|
 | [`crates/core`](crates/core) | Domain types, L1 policy, L1+L2 combination, pod renderer, audit chain. Pure; no I/O |
-| [`crates/control`](crates/control) | Control-plane API (axum), orchestrator, judge client, Kubernetes spawner, Postgres store |
+| [`crates/control`](crates/control) | Control-plane API (axum), orchestrator, judge client, Kubernetes spawner, tool gateway, Postgres store and migrations |
+| [`crates/runner`](crates/runner) | The agent loop inside each pod: task → model → tools → result, all through the gateway |
 | [`crates/site`](crates/site) | Serves the write-up or the dashboard from [`site/`](site), by network |
 | [`examples/`](examples) | Templates and config on made-up workloads, tested to load and render |
 | [`deploy/roles.sql`](deploy/roles.sql) | The INSERT-only audit role |

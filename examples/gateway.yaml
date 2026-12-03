@@ -1,0 +1,34 @@
+# Example tool-gateway config. Your real one is private (upstream URLs, key
+# files, budgets). The gateway is the only destination agent pods can reach.
+bind: 0.0.0.0:8080
+database_url_file: /secrets/database-url
+templates_dir: /config/templates        # the same templates the control plane loads
+agent_namespace: agents-exec
+token_audience: tool-gateway            # matches render.token_audience in control.yaml
+stall_after_secs: 900                   # alert after 15 quiet minutes; never stops the agent
+
+guard:
+  url: http://judge.example.svc:8080/v1/messages
+  model: judge-model-from-a-different-family
+  timeout_secs: 20
+
+llm:
+  url: http://model-proxy.example.svc:8000/v1/chat
+  api_key_file: /secrets/llm-key
+  key_headers: [bearer]
+  headers: { x-source: agents-gateway }
+  set_fields: { client_id: agents-gateway }   # forced; the agent can't override it
+  models: [small-model]
+  default_model: small-model
+  max_tokens: 4096
+  timeout_secs: 120
+
+budgets:
+  default_tokens: 200000
+  per_template:
+    docs-summarizer: 50000
+
+tools:
+  read-doc: { kind: http, url: "http://docs-tool.example.svc:8080/call", api_key_file: /secrets/docs-tool-key }
+  post-comment: { kind: http, url: "http://comments-tool.example.svc:8080/call" }
+  git-read: { kind: echo }

@@ -155,8 +155,12 @@ async fn kill(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<Strin
 }
 
 async fn approvals(State(s): State<AppState>, Caller(c): Caller) -> Response {
-    if !c.scopes.iter().any(|x| matches!(x, agents_core::model::Scope::ApproveUpTo(_))) {
-        return OrchestratorError::Forbidden("needs an approve scope").into_response();
+    if !(Orchestrator::sees_all(&c)
+        || c.scopes
+            .iter()
+            .any(|x| matches!(x, agents_core::model::Scope::ApproveUpTo(_))))
+    {
+        return OrchestratorError::Forbidden("needs an approve scope or read:all").into_response();
     }
     match s.orch.store.open_approvals().await {
         Ok(v) => Json(v).into_response(),

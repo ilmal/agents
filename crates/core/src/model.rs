@@ -263,6 +263,10 @@ pub enum Scope {
     KillOwn,
     /// `read:agents`: may read status of agents it spawned.
     ReadAgents,
+    /// `read:all`: may read every agent, approval and the audit log, and
+    /// nothing else (no spawn, kill or approve). For dashboards. Refused
+    /// for MCP callers.
+    ReadAll,
 }
 
 impl Scope {
@@ -273,6 +277,7 @@ impl Scope {
             "spawn:*" => Ok(Self::SpawnAny),
             "kill:own" => Ok(Self::KillOwn),
             "read:agents" => Ok(Self::ReadAgents),
+            "read:all" => Ok(Self::ReadAll),
             _ => {
                 if let Some(l) = s.strip_prefix("spawn:tier<=") {
                     Level::parse(l).map(Self::SpawnUpTo).ok_or_else(bad)
@@ -294,6 +299,7 @@ impl Scope {
             Self::ApproveUpTo(l) => format!("approve:{}", l.as_str()),
             Self::KillOwn => "kill:own".into(),
             Self::ReadAgents => "read:agents".into(),
+            Self::ReadAll => "read:all".into(),
         }
     }
 }
@@ -417,7 +423,14 @@ tools:
 
     #[test]
     fn scopes_round_trip_and_unknown_fails() {
-        for s in ["spawn:tier<=high", "spawn:*", "approve:critical", "kill:own", "read:agents"] {
+        for s in [
+            "spawn:tier<=high",
+            "spawn:*",
+            "approve:critical",
+            "kill:own",
+            "read:agents",
+            "read:all",
+        ] {
             assert_eq!(Scope::parse(s).map(|x| x.render()), Ok(s.to_owned()));
         }
         assert!(Scope::parse("spawn:tier<=root").is_err());

@@ -98,10 +98,12 @@ struct World {
 async fn world(with_guard: bool) -> Option<World> {
     let (db_url, _) = fresh_db().await?;
     let (judge_url, judge) = fake_judge().await;
+    Store::migrate(&db_url).await.unwrap();
     let store = Store::connect(&db_url).await.unwrap();
     let t = |s: &str| EgressTarget::new(s).unwrap();
     let render = RenderConfig {
         namespace: "agents-exec".into(),
+        image_pull_secrets: vec![],
         node_selector: BTreeMap::new(),
         egress: [(t("tool-gateway"), EgressPeer { namespace_labels: BTreeMap::new(), pod_labels: BTreeMap::new(), port: 8080 })].into(),
         gateway_target: t("tool-gateway"),
@@ -125,9 +127,29 @@ async fn world(with_guard: bool) -> Option<World> {
         spawner: SpawnerMode::DryRun,
         guard: guard_cfg.clone(),
         callers: vec![
-            caller("user:op", CallerKind::User, "op-token", &["spawn:*", "approve:critical", "kill:own"], None),
-            caller("mcp:ci-bot", CallerKind::Mcp, "ci-token", &["spawn:tier<=medium", "kill:own", "read:agents"], Some(&["docs-summarizer"])),
+            caller(
+                "user:op",
+                CallerKind::User,
+                "op-token",
+                &["spawn:*", "approve:critical", "kill:own"],
+                None,
+            ),
+            caller(
+                "mcp:ci-bot",
+                CallerKind::Mcp,
+                "ci-token",
+                &["spawn:tier<=medium", "kill:own", "read:agents"],
+                Some(&["docs-summarizer"]),
+            ),
+            caller(
+                "system:viewer",
+                CallerKind::System,
+                "view-token",
+                &["read:all"],
+                Some(&[]),
+            ),
         ],
+        reap_after_secs: 600,
     };
     let orch = Arc::new(Orchestrator {
         store,
@@ -170,6 +192,33 @@ async fn allowed_spawn_runs_and_leaves_a_verifiable_trail() {
     assert_eq!(events(&all), ["spawn.l1", "spawn.l2", "spawn.allow", "agent.created"]);
     agents_core::audit::verify(&all).unwrap();
     assert_eq!(w.judge.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn finished_agents_are_reaped_once_and_running_ones_never() {
+    let Some(w) = world(true).await else { return eprintln!("AGENTS_TEST_PG unset: skipped") };
+    let mcp = &w.cfg.callers[1];
+    let SpawnResult::Spawned { agent_id: done } = w.orch.spawn(mcp, req("docs-summarizer")).await.unwrap() else { panic!("spawn") };
+    assert!(w.orch.store.finish(&done, &serde_json::json!({ "answer": 1 })).await.unwrap());
+    assert_eq!(w.orch.reap(3600).await.unwrap(), 0, "not old enough yet");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(w.orch.reap(0).await.unwrap(), 1);
+    assert!(w.orch.store.reaped_at(&done).await.unwrap().is_some());
+    assert_eq!(w.orch.reap(0).await.unwrap(), 0, "a reaped agent is not reaped again");
+    let row = w.orch.store.agent(&done).await.unwrap().unwrap();
+    assert_eq!(row.status, "done", "the row and its result stay");
+    let all = w.orch.store.audit_all().await.unwrap();
+    assert_eq!(events(&all).last().map(String::as_str), Some("agent.reaped"));
+    agents_core::audit::verify(&all).unwrap();
+}
+
+#[tokio::test]
+async fn app_refuses_an_unmigrated_database() {
+    let Some((db_url, _)) = fresh_db().await else {
+        return;
+    };
+    let e = Store::connect(&db_url).await.err().expect("must refuse");
+    assert!(e.to_string().contains("agents-control migrate"), "{e}");
 }
 
 #[tokio::test]
@@ -320,4 +369,55 @@ async fn app_role_cannot_rewrite_the_audit_log() {
     assert!(sqlx::query("UPDATE audit SET event = 'x'").execute(&app).await.is_err());
     assert!(sqlx::query("DELETE FROM audit").execute(&app).await.is_err());
     assert!(sqlx::query("TRUNCATE audit").execute(&app).await.is_err());
+}
+
+#[tokio::test]
+async fn read_all_sees_everything_and_changes_nothing() {
+    let Some(w) = world(true).await else { return };
+    let op = &w.cfg.callers[0];
+    let viewer = &w.cfg.callers[2];
+    let SpawnResult::Spawned { agent_id } = w.orch.spawn(op, req("docs-summarizer")).await.unwrap()
+    else {
+        panic!()
+    };
+    let SpawnResult::Parked { approval_id, .. } =
+        w.orch.spawn(op, req("refund-reconciler")).await.unwrap()
+    else {
+        panic!()
+    };
+    let app = router(AppState {
+        orch: w.orch.clone(),
+        cfg: w.cfg.clone(),
+    });
+    let get = |path: &str| {
+        Request::get(path)
+            .header("authorization", "Bearer view-token")
+            .body(Body::empty())
+            .unwrap()
+    };
+    for path in [
+        "/v1/agents",
+        "/v1/approvals",
+        "/v1/audit",
+        "/v1/audit/verify",
+        &format!("/v1/agents/{agent_id}"),
+    ] {
+        let r = app.clone().oneshot(get(path)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+    }
+    // Reads everything, changes nothing.
+    assert!(matches!(
+        w.orch.kill(viewer, &agent_id).await,
+        Err(OrchestratorError::NotFound)
+    ));
+    assert!(matches!(
+        w.orch.decide(viewer, approval_id, true).await,
+        Err(OrchestratorError::Forbidden(_))
+    ));
+    let r = w.orch.spawn(viewer, req("docs-summarizer")).await.unwrap();
+    assert!(matches!(r, SpawnResult::Denied { .. }), "{r:?}");
+    assert_eq!(
+        w.orch.store.agent(&agent_id).await.unwrap().unwrap().status,
+        "running"
+    );
 }

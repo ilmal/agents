@@ -16,3 +16,21 @@ fn example_templates_and_config_load() {
         agents_core::render::render(tpl, &id, &std::collections::BTreeSet::new(), &cfg.render).unwrap();
     }
 }
+
+#[test]
+fn example_gateway_config_loads_and_names_real_template_tools() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let g = agents_control::gateway::GatewayConfig::load(&root.join("gateway.yaml")).unwrap();
+    let t = agents_control::config::load_templates(&root.join("templates")).unwrap();
+    // Every tool with a backend exists in some template, and budget overrides name real templates.
+    let tools: std::collections::BTreeSet<_> = t
+        .values()
+        .flat_map(|x| x.tools.iter().map(|g| g.name.clone()))
+        .collect();
+    assert!(
+        g.tools.keys().all(|k| tools.contains(k)),
+        "{:?}",
+        g.tools.keys()
+    );
+    assert!(g.budgets.per_template.keys().all(|k| t.contains_key(k)));
+}
