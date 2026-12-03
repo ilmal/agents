@@ -1,0 +1,20 @@
+[package]
+name = "agents-site"
+version = "0.1.0"
+description = "Serves the public landing page, the write-up and the dashboard entry."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = "0.8.9"
+ipnet = "2.12.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tower-http = { version = "0.7.1", features = ["set-header"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
+
+[lints]
+workspace = true

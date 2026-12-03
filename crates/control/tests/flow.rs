@@ -1,0 +1,323 @@
+//! End-to-end flow against a real Postgres and a fake judge model.
+//! Needs `AGENTS_TEST_PG` = an admin URL, e.g.
+//! `postgres://postgres:test@127.0.0.1:55439/postgres`; skipped when unset.
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic, clippy::indexing_slicing, missing_docs)]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use agents_control::api::{router, AppState};
+use agents_control::config::{CallerConfig, Config, GuardConfig, SpawnerMode};
+use agents_control::guard_client::Guard;
+use agents_control::orchestrator::{Orchestrator, OrchestratorError, SpawnResult};
+use agents_control::spawner::Spawner;
+use agents_control::store::Store;
+use agents_core::ids::{CallerId, EgressTarget, TemplateId};
+use agents_core::model::{CallerIdentity, CallerKind, Scope, SpawnRequest, Template};
+use agents_core::policy::{CallerPolicy, ClusterCaps, TemplateAllow};
+use agents_core::render::{EgressPeer, RenderConfig};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+
+struct FakeJudge {
+    verdict: Mutex<String>,
+    calls: AtomicUsize,
+}
+
+async fn fake_judge() -> (String, Arc<FakeJudge>) {
+    let j = Arc::new(FakeJudge { verdict: Mutex::new("allow".into()), calls: AtomicUsize::new(0) });
+    let jj = j.clone();
+    let app = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let j = jj.clone();
+            async move {
+                j.calls.fetch_add(1, Ordering::SeqCst);
+                // The data must arrive as the user turn, never as the system prompt.
+                assert!(body["system"].as_str().unwrap().starts_with("You are a security reviewer"));
+                let v = j.verdict.lock().unwrap().clone();
+                axum::Json(serde_json::json!({
+                    "content": [{"type": "text", "text": format!("{{\"verdict\":\"{v}\",\"reason\":\"test says {v}\"}}")}]
+                }))
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (format!("http://{addr}/v1/messages"), j)
+}
+
+async fn fresh_db() -> Option<(String, String)> {
+    let Ok(admin) = std::env::var("AGENTS_TEST_PG") else {
+        // Skipping silently would report these as passed. Never in CI.
+        assert!(std::env::var_os("CI").is_none(), "AGENTS_TEST_PG must be set in CI");
+        eprintln!("AGENTS_TEST_PG unset: end-to-end test skipped");
+        return None;
+    };
+    let name = format!("t_{:016x}", rand::random::<u64>());
+    let pool = sqlx::PgPool::connect(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&pool).await.unwrap();
+    let base = admin.rsplit_once('/').unwrap().0.to_owned();
+    Some((format!("{base}/{name}"), base))
+}
+
+fn tpl(id: &str, tier: &str, tools: &str) -> Template {
+    Template::from_yaml(&format!(
+        "id: {id}\nversion: 1\ntier: {tier}\npurpose: test {id}\nimage: r/runner:1.0\nruntime: {{ kind: standard }}\negress: [tool-gateway]\ntools: {tools}\n"
+    ))
+    .unwrap()
+}
+
+fn caller(id: &str, kind: CallerKind, token: &str, scopes: &[&str], only: Option<&[&str]>) -> CallerConfig {
+    CallerConfig {
+        id: CallerId::new(id).unwrap(),
+        kind,
+        token_sha256: hex::encode(Sha256::digest(token.as_bytes())),
+        scopes: scopes.iter().map(|s| Scope::parse(s).unwrap()).collect(),
+        policy: CallerPolicy {
+            templates: only.map_or(TemplateAllow::Any, |o| TemplateAllow::Only(o.iter().map(|s| TemplateId::new(*s).unwrap()).collect())),
+            max_spawns_per_hour: 5,
+            max_running: 3,
+            callback_hosts: std::collections::BTreeSet::default(),
+        },
+    }
+}
+
+struct World {
+    orch: Arc<Orchestrator>,
+    cfg: Arc<Config>,
+    judge: Arc<FakeJudge>,
+    db_url: String,
+}
+
+async fn world(with_guard: bool) -> Option<World> {
+    let (db_url, _) = fresh_db().await?;
+    let (judge_url, judge) = fake_judge().await;
+    let store = Store::connect(&db_url).await.unwrap();
+    let t = |s: &str| EgressTarget::new(s).unwrap();
+    let render = RenderConfig {
+        namespace: "agents-exec".into(),
+        node_selector: BTreeMap::new(),
+        egress: [(t("tool-gateway"), EgressPeer { namespace_labels: BTreeMap::new(), pod_labels: BTreeMap::new(), port: 8080 })].into(),
+        gateway_target: t("tool-gateway"),
+        gateway_url: "http://gw".into(),
+        token_audience: "tool-gateway".into(),
+        token_seconds: 600,
+    };
+    let guard_cfg = with_guard.then(|| GuardConfig { url: judge_url, model: "judge".into(), api_key_file: None, timeout_secs: 5 });
+    let templates: BTreeMap<_, _> = [
+        tpl("docs-summarizer", "low", "[{ name: read-doc, sensitivity: low }]"),
+        tpl("refund-reconciler", "critical", "[{ name: refund-issue, sensitivity: critical }]"),
+    ]
+    .into_iter()
+    .map(|t| (t.id.clone(), t))
+    .collect();
+    let cfg = Config {
+        bind: "127.0.0.1:0".into(),
+        database_url_file: "/dev/null".into(),
+        templates_dir: "/dev/null".into(),
+        render: render.clone(),
+        spawner: SpawnerMode::DryRun,
+        guard: guard_cfg.clone(),
+        callers: vec![
+            caller("user:op", CallerKind::User, "op-token", &["spawn:*", "approve:critical", "kill:own"], None),
+            caller("mcp:ci-bot", CallerKind::Mcp, "ci-token", &["spawn:tier<=medium", "kill:own", "read:agents"], Some(&["docs-summarizer"])),
+        ],
+    };
+    let orch = Arc::new(Orchestrator {
+        store,
+        templates,
+        render,
+        spawner: Spawner::DryRun,
+        guard: Guard::new(guard_cfg).unwrap(),
+        cluster: ClusterCaps::default(),
+    });
+    Some(World { orch, cfg: Arc::new(cfg), judge, db_url })
+}
+
+fn req(template: &str) -> SpawnRequest {
+    SpawnRequest {
+        template_id: TemplateId::new(template).unwrap(),
+        task_payload: serde_json::json!({"goal": "summarize the onboarding doc"}),
+        deadline: None,
+        callback_url: None,
+        // Deliberately forged: the orchestrator must replace it.
+        caller_identity: CallerIdentity { kind: CallerKind::System, id: CallerId::new("system:root").unwrap(), scopes: vec![Scope::SpawnAny] },
+        requested_capabilities: vec![],
+    }
+}
+
+fn events(entries: &[agents_core::audit::Entry]) -> Vec<String> {
+    entries.iter().map(|e| e.event.clone()).collect()
+}
+
+#[tokio::test]
+async fn allowed_spawn_runs_and_leaves_a_verifiable_trail() {
+    let Some(w) = world(true).await else { return eprintln!("AGENTS_TEST_PG unset: skipped") };
+    let mcp = &w.cfg.callers[1];
+    let r = w.orch.spawn(mcp, req("docs-summarizer")).await.unwrap();
+    let SpawnResult::Spawned { agent_id } = r else { panic!("expected spawn, got {r:?}") };
+    let row = w.orch.store.agent(&agent_id).await.unwrap().unwrap();
+    assert_eq!(row.status, "running");
+    assert_eq!(row.caller, "mcp:ci-bot", "identity must come from auth, not the request");
+    assert_eq!(row.request["caller_identity"]["id"], "mcp:ci-bot");
+    let all = w.orch.store.audit_all().await.unwrap();
+    assert_eq!(events(&all), ["spawn.l1", "spawn.l2", "spawn.allow", "agent.created"]);
+    agents_core::audit::verify(&all).unwrap();
+    assert_eq!(w.judge.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn no_guard_means_every_spawn_is_denied() {
+    let Some(w) = world(false).await else { return };
+    let r = w.orch.spawn(&w.cfg.callers[0], req("docs-summarizer")).await.unwrap();
+    let SpawnResult::Denied { reason, .. } = r else { panic!("expected deny, got {r:?}") };
+    assert!(reason.contains("fail closed"), "{reason}");
+    assert!(w.orch.store.agents(None, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn guard_deny_stops_the_spawn() {
+    let Some(w) = world(true).await else { return };
+    *w.judge.verdict.lock().unwrap() = "deny".into();
+    let r = w.orch.spawn(&w.cfg.callers[0], req("docs-summarizer")).await.unwrap();
+    assert!(matches!(r, SpawnResult::Denied { checks: None, .. }), "{r:?}");
+}
+
+#[tokio::test]
+async fn l1_denial_never_reaches_the_guard() {
+    let Some(w) = world(true).await else { return };
+    // MCP bot asks for a critical template outside its allowlist and ceiling.
+    let r = w.orch.spawn(&w.cfg.callers[1], req("refund-reconciler")).await.unwrap();
+    let SpawnResult::Denied { checks: Some(c), .. } = r else { panic!("expected L1 deny, got {r:?}") };
+    assert_eq!(c.failed(), ["template-allowed", "tier-within-scope"]);
+    assert_eq!(w.judge.calls.load(Ordering::SeqCst), 0);
+    assert!(w.orch.store.agents(None, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn critical_spawn_parks_then_runs_once_approved() {
+    let Some(w) = world(true).await else { return };
+    let op = &w.cfg.callers[0];
+    let bot = &w.cfg.callers[1];
+    let r = w.orch.spawn(op, req("refund-reconciler")).await.unwrap();
+    let SpawnResult::Parked { agent_id, approval_id, .. } = r else { panic!("expected park, got {r:?}") };
+    assert_eq!(w.orch.store.agent(&agent_id).await.unwrap().unwrap().status, "parked");
+
+    // A bot without an approve scope can't approve.
+    assert!(matches!(w.orch.decide(bot, approval_id, true).await, Err(OrchestratorError::Forbidden(_))));
+    assert_eq!(w.orch.decide(op, approval_id, true).await.unwrap(), "approved");
+    assert_eq!(w.orch.store.agent(&agent_id).await.unwrap().unwrap().status, "running");
+    // Exactly once.
+    assert!(w.orch.decide(op, approval_id, true).await.is_err());
+}
+
+#[tokio::test]
+async fn rate_limit_holds_across_requests() {
+    let Some(w) = world(true).await else { return };
+    let bot = &w.cfg.callers[1];
+    let mut spawned = 0;
+    for _ in 0..7 {
+        if matches!(w.orch.spawn(bot, req("docs-summarizer")).await.unwrap(), SpawnResult::Spawned { .. }) {
+            spawned += 1;
+        }
+    }
+    // max_running 3 stops it before max 5/hour does.
+    assert_eq!(spawned, 3);
+}
+
+#[tokio::test]
+async fn concurrent_spawns_cannot_exceed_max_running() {
+    let Some(w) = world(true).await else { return };
+    let bot = w.cfg.callers[1].clone();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..5 {
+        let (o, b) = (w.orch.clone(), bot.clone());
+        set.spawn(async move { o.spawn(&b, req("docs-summarizer")).await.unwrap() });
+    }
+    let mut spawned = 0;
+    while let Some(r) = set.join_next().await {
+        if matches!(r.unwrap(), SpawnResult::Spawned { .. }) {
+            spawned += 1;
+        }
+    }
+    assert!(spawned <= 3, "max_running is 3, got {spawned}");
+    let live = w.orch.store.agents(Some("mcp:ci-bot"), 50).await.unwrap().into_iter().filter(|a| a.status == "running").count();
+    assert!(live <= 3);
+}
+
+#[tokio::test]
+async fn kill_is_owner_or_operator_only() {
+    let Some(w) = world(true).await else { return };
+    let op = &w.cfg.callers[0];
+    let bot = &w.cfg.callers[1];
+    let SpawnResult::Spawned { agent_id: ops } = w.orch.spawn(op, req("docs-summarizer")).await.unwrap() else { panic!() };
+    // The bot can't see or kill the operator's agent.
+    assert!(matches!(w.orch.kill(bot, &ops).await, Err(OrchestratorError::NotFound)));
+    let SpawnResult::Spawned { agent_id: bots } = w.orch.spawn(bot, req("docs-summarizer")).await.unwrap() else { panic!() };
+    w.orch.kill(bot, &bots).await.unwrap();
+    w.orch.kill(op, &ops).await.unwrap();
+    assert_eq!(w.orch.store.agent(&ops).await.unwrap().unwrap().status, "killed");
+    agents_core::audit::verify(&w.orch.store.audit_all().await.unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn api_takes_identity_from_the_token_only() {
+    let Some(w) = world(true).await else { return };
+    let app = router(AppState { orch: w.orch.clone(), cfg: w.cfg.clone() });
+    let send = |token: Option<&str>, body: serde_json::Value| {
+        let mut b = Request::post("/v1/spawn").header("content-type", "application/json");
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        b.body(Body::from(body.to_string())).unwrap()
+    };
+    let good = serde_json::json!({"template_id": "docs-summarizer", "task_payload": {"goal": "x"}});
+    let r = app.clone().oneshot(send(None, good.clone())).await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = app.clone().oneshot(send(Some("wrong"), good.clone())).await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    // A body that tries to set its own identity is rejected outright.
+    let mut forged = good.clone();
+    forged["caller_identity"] = serde_json::json!({"type": "user", "id": "user:op", "scopes": ["spawn:*"]});
+    let r = app.clone().oneshot(send(Some("ci-token"), forged)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let r = app.clone().oneshot(send(Some("ci-token"), good)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["result"], "spawned");
+    // The bot can't read the audit log.
+    let r = app
+        .oneshot(Request::get("/v1/audit").header("authorization", "Bearer ci-token").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn app_role_cannot_rewrite_the_audit_log() {
+    let Some(w) = world(true).await else { return };
+    w.orch.spawn(&w.cfg.callers[0], req("docs-summarizer")).await.unwrap();
+    let owner = sqlx::PgPool::connect(&w.db_url).await.unwrap();
+    let role = format!("app_{:08x}", rand::random::<u32>());
+    let roles = include_str!("../../../deploy/roles.sql").replace("agents_app", &role);
+    for stmt in roles.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let stmt: String = stmt.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+        if stmt.trim().is_empty() {
+            continue;
+        }
+        let stmt = stmt.replace(&format!("CREATE ROLE {role} LOGIN"), &format!("CREATE ROLE {role} LOGIN PASSWORD 'pw'"));
+        sqlx::query(sqlx::AssertSqlSafe(stmt)).execute(&owner).await.unwrap();
+    }
+    let app_url = w.db_url.replacen("postgres:test@", &format!("{role}:pw@"), 1);
+    let app = sqlx::PgPool::connect(&app_url).await.unwrap();
+    assert!(sqlx::query("SELECT count(*) FROM audit").execute(&app).await.is_ok());
+    assert!(sqlx::query("UPDATE audit SET event = 'x'").execute(&app).await.is_err());
+    assert!(sqlx::query("DELETE FROM audit").execute(&app).await.is_err());
+    assert!(sqlx::query("TRUNCATE audit").execute(&app).await.is_err());
+}

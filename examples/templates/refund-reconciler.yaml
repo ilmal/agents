@@ -1,0 +1,12 @@
+# Critical: every spawn and every refund call waits for a person, even when
+# both automated layers allow it.
+id: refund-reconciler
+version: 1
+tier: critical
+purpose: Match a refund batch against the ledger and issue the refunds that match
+image: registry.example/agents/runner:0.1.0
+runtime: { kind: standard }
+egress: [llm-api, tool-gateway]
+tools:
+  - { name: ledger-read, sensitivity: high }
+  - { name: refund-issue, sensitivity: critical }

@@ -1,0 +1,233 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>agents</title>
+<meta name="description" content="agents: Claude agents in throwaway Kubernetes pods, each with only what its template grants. A short write-up with a clickable diagram and a dashboard mock.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* VOICE   a developer's short write-up, first person, few words
+   IDEA    a site plan you can click: every box on the plan opens its own label card
+   PICTURE the two-plane diagram, large, each part clickable, with a step-through of one request
+   COLOUR  skills-view's dark family: near-black, #0078d4 blue; green/amber/red only on the gates
+   TYPE    Inter Tight titles, Inter 17px text, JetBrains Mono for names and code
+   LAYOUT  640px reading column; the diagram and its info card break out to 1120px */
+:root{color-scheme:dark;--bg:#111214;--p1:#17191d;--p2:#1e2026;--ln:#2a2d34;--ln2:#212329;--ink:#e6e8eb;--ink2:#aab1bb;--ink3:#80878f;--acc:#0078d4;--acc2:#4daafc;--ok:#3fae96;--no:#f14c4c;--esc:#d4a42a;--ui:"Inter",system-ui,sans-serif;--disp:"Inter Tight","Inter",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,Menlo,monospace}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:76px}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 17px/1.7 var(--ui);overflow-x:clip;-webkit-font-smoothing:antialiased}
+a{color:var(--acc2);text-underline-offset:3px}
+:focus-visible{outline:2px solid var(--acc2);outline-offset:2px;border-radius:4px}
+code{font:400 .86em var(--mono);background:var(--p2);border:1px solid var(--ln2);border-radius:4px;padding:1px 5px;overflow-wrap:anywhere}
+.col{max-width:640px;margin:0 auto;padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wide{max-width:1120px;margin:0 auto;padding-left:max(4vw,16px,env(safe-area-inset-left,0px));padding-right:max(4vw,16px,env(safe-area-inset-right,0px))}
+.nav{position:sticky;top:0;z-index:10;background:rgba(17,18,20,.9);backdrop-filter:blur(10px);border-bottom:1px solid var(--ln2)}
+.nav .wide{display:flex;align-items:center;gap:16px;min-height:58px}
+.brand{display:flex;align-items:center;gap:10px;font:600 15.5px var(--mono);color:var(--ink);text-decoration:none}
+.tabsw{display:inline-flex;gap:2px;background:var(--p1);border:1px solid var(--ln);border-radius:8px;padding:3px}
+.tabsw a{font:500 13.5px var(--ui);color:var(--ink2);text-decoration:none;padding:5px 12px;border-radius:6px;min-height:32px;display:inline-flex;align-items:center}
+.tabsw a.on{background:var(--p2);color:var(--ink)}
+.tabsw a:hover{color:var(--ink)}
+.gh{margin-left:auto;font:500 14px var(--ui);color:var(--ink2);text-decoration:none;padding:8px 12px;border-radius:6px}
+.gh:hover{background:var(--p1);color:var(--ink)}
+header{padding:clamp(40px,6vw,76px) 0 8px}
+.kick{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+.chip{font:500 13px var(--ui);color:var(--ink2);border:1px solid var(--ln);border-radius:999px;padding:3px 11px}
+.chip.b{color:var(--acc2);border-color:rgba(77,170,252,.4)}
+h1{font:700 clamp(34px,5vw,52px)/1.05 var(--disp);letter-spacing:-.03em;margin:0 0 16px;text-wrap:balance}
+.dek{font-size:clamp(18px,1.8vw,20px);line-height:1.55;color:var(--ink2);margin:0 0 22px}
+.by{display:flex;align-items:center;gap:12px;font-size:14.5px;color:var(--ink3)}
+.av{width:34px;height:34px;border-radius:50%;background:linear-gradient(135deg,#0078d4,#3fae96);display:grid;place-items:center;font:600 14px var(--ui);color:#fff;flex:none}
+.by b{color:var(--ink);font-weight:500}
+/* diagram */
+.plan{margin:34px auto 0;background:var(--p1);border:1px solid var(--ln);border-radius:14px;overflow:hidden}
+.plan .fig{position:relative;aspect-ratio:1120/520;margin:clamp(10px,2vw,20px)}
+.plan svg{position:absolute;inset:0;width:100%;height:100%}
+.plan text{font-family:var(--ui);pointer-events:none}
+.nd{cursor:pointer;outline:none}
+.nd rect.b{transition:fill .15s,stroke .15s}
+.nd:hover rect.b,.nd:focus-visible rect.b{stroke:#4daafc}
+.nd.on rect.b{stroke:#4daafc;stroke-width:2.5;fill:#0f2a40}
+.ar{fill:none;stroke:#3b4a5c;stroke-width:2}
+.ar.lit{stroke:#4daafc}
+.info{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 24px;align-items:start;border-top:1px solid var(--ln);padding:18px clamp(16px,2.4vw,26px) 20px;background:#15171b}
+.info h3{font:700 20px/1.2 var(--disp);margin:0;letter-spacing:-.01em}
+.info .where{font:500 12.5px var(--mono);color:var(--ink3);margin-top:3px}
+.info p{margin:8px 0 0;font-size:15.5px;line-height:1.6;color:var(--ink2);grid-column:1/-1;max-width:78ch}
+.info ul{grid-column:1/-1;margin:8px 0 0;padding:0;list-style:none;display:flex;flex-wrap:wrap;gap:6px}
+.info li{font:400 12.5px/22px var(--mono);border:1px solid var(--ln);background:var(--p2);border-radius:5px;padding:0 8px;color:var(--ink)}
+.info .go{grid-column:1/-1;font-size:14.5px;margin-top:10px}
+.ctl{display:flex;gap:8px;align-items:center}
+.ctl button{background:var(--p2);border:1px solid var(--ln);color:var(--ink);border-radius:7px;min-height:38px;padding:0 14px;font:500 14px var(--ui);cursor:pointer;white-space:nowrap}
+.ctl button:hover{border-color:var(--ink3)}
+.ctl button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+.ctl .stp{font:500 12.5px var(--mono);color:var(--ink3);min-width:40px;text-align:right}
+.mparts{display:none}
+article{padding:clamp(40px,5vw,64px) 0 0}
+article h2{font:700 clamp(23px,2.6vw,28px)/1.15 var(--disp);letter-spacing:-.02em;margin:48px 0 12px}
+article h2:first-child{margin-top:0}
+article p{margin:0 0 16px}
+blockquote{margin:20px 0;padding:2px 0 2px 18px;border-left:3px solid var(--acc);font-size:19px;line-height:1.5}
+.code{border:1px solid var(--ln);border-radius:10px;overflow:hidden;background:#15161a;margin:18px 0}
+.code .h{display:flex;justify-content:space-between;align-items:center;padding:6px 8px 6px 14px;background:var(--p1);border-bottom:1px solid var(--ln);font:400 12.5px var(--mono);color:var(--ink3)}
+.code button{border:1px solid var(--ln);background:var(--p2);color:var(--ink);border-radius:5px;min-height:32px;padding:0 10px;cursor:pointer;font:500 12.5px var(--ui)}
+pre{margin:0;padding:14px 16px;font:400 13px/1.65 var(--mono);color:#d4d4d4;overflow-x:auto}
+pre .k{color:#9cdcfe}pre .s{color:#ce9178}pre .c{color:#6a9955}
+.story{border:1px solid var(--ln);border-radius:10px;overflow:hidden;margin:18px 0}
+.story div{display:grid;grid-template-columns:76px minmax(0,1fr);gap:12px;padding:9px 14px;border-bottom:1px solid var(--ln2);font-size:15px;line-height:1.5;background:var(--p1)}
+.story div:last-child{border-bottom:0}
+.story time{font:400 12.5px/22px var(--mono);color:var(--ink3)}
+.story .no{color:#ff9a9a}
+.dash{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center;background:var(--p1);border:1px solid var(--ln);border-radius:12px;padding:18px 20px;text-decoration:none;color:var(--ink);margin:18px 0}
+.dash:hover{border-color:#1d4f7a}
+.dash b{display:block;font:600 17px var(--disp)}
+.dash span{font-size:15px;color:var(--ink2)}
+.dash em{font-style:normal;color:#fff;background:var(--acc);border-radius:7px;padding:8px 14px;font:600 14px var(--ui);white-space:nowrap}
+footer{border-top:1px solid var(--ln2);margin-top:64px;padding:22px 0 calc(32px + env(safe-area-inset-bottom,0px));font-size:14px;color:var(--ink3)}
+footer .wide{display:flex;flex-wrap:wrap;gap:8px 22px}
+footer a{color:var(--ink2)}
+@media(max-width:700px){
+.plan .fig{display:none}
+.mparts{display:flex;flex-wrap:wrap;gap:6px;padding:14px 14px 4px}
+.mparts button{background:var(--p2);border:1px solid var(--ln);color:var(--ink);border-radius:6px;min-height:38px;padding:0 11px;font:500 14px var(--ui);cursor:pointer}
+.mparts button.on{background:#0f2a40;border-color:var(--acc2)}
+.info{grid-template-columns:minmax(0,1fr)}
+.ctl{order:9}
+.gh{display:none}.tabsw{margin-left:auto}
+.dash{grid-template-columns:minmax(0,1fr)}.dash em{justify-self:start}
+}
+</style>
+</head>
+<body>
+<nav class="nav"><div class="wide"><a class="brand" href="#top"><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="6" fill="none" stroke="#6e7681" stroke-width="2" stroke-dasharray="4 3"/><circle cx="16" cy="16" r="5" fill="#4daafc"/></svg>agents</a><div class="tabsw" aria-label="Pages"><a href="index.html" class="on" aria-current="page">Write-up</a><a href="dashboard.html">Dashboard</a></div><a class="gh" href="https://github.com/ilmal/agents">GitHub</a></div></nav>
+
+<header id="top"><div class="col">
+ <div class="kick"><span class="chip b">Open source</span><span class="chip">Claude</span><span class="chip">Kubernetes</span></div>
+ <h1>Claude agents that can't reach past their job</h1>
+ <p class="dek">Each agent runs in a throwaway pod with only what its template grants. Every risky call is checked twice before it runs.</p>
+ <div class="by"><span class="av" aria-hidden="true">N</span><span><b>Nils</b> · <a href="https://ilmal.se">ilmal.se</a> · December 2026 · 3 min read</span></div>
+</div>
+<div class="wide"><figure class="plan" style="margin-bottom:0" aria-label="How a request moves through the system. Select a part to read about it.">
+ <div class="fig"><svg id="plan" viewBox="0 0 1120 520" role="group" aria-label="System diagram">
+  <defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#3b4a5c"/></marker><marker id="ahl" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#4daafc"/></marker></defs>
+  <rect x="196" y="16" width="468" height="488" rx="14" fill="#14202c" stroke="#1d4f7a"/><text x="216" y="44" fill="#4daafc" font-size="13" font-weight="600">Control plane · trusted · runs no agent code</text>
+  <g class="nd" data-k="pods" tabindex="0" role="button" aria-label="Execution plane"><rect class="b" x="700" y="16" width="404" height="488" rx="14" fill="#1a1416" stroke="#5a2a2a"/><text x="720" y="44" fill="#ff9a9a" font-size="13" font-weight="600">Execution plane · untrusted · disposable</text><g id="pods"></g></g>
+  <g id="arrows"></g>
+  <g id="nodes"></g>
+ </svg></div>
+ <div class="mparts" id="mparts"></div>
+ <div class="info" id="info" aria-live="polite"></div>
+</figure></div>
+</header>
+
+<article><div class="col">
+ <h2>The rule</h2>
+ <blockquote>A compromised agent can reach exactly what it was granted at spawn time. The model is not a security boundary.</blockquote>
+ <p>So the limits live where a prompt can't reach them: the pod's ServiceAccount, its NetworkPolicy, what's mounted, and a gateway between the agent and anything that matters.</p>
+
+ <h2>Grants come from templates</h2>
+ <p>If it isn't in the template, a request can't ask for it.</p>
+ <div class="code"><div class="h"><span>templates/catalog-analyst.yaml</span><button id="cp">Copy</button></div><pre id="tplc"><span class="k">tier</span>: <span class="s">high</span>
+<span class="k">runtime</span>: <span class="s">gvisor</span>
+<span class="k">egress</span>: [<span class="s">llm-api</span>, <span class="s">tool-gateway</span>]
+<span class="k">tools</span>:
+  - { <span class="k">name</span>: <span class="s">db_query_ro</span>, <span class="k">sensitivity</span>: <span class="s">high</span> }
+  - { <span class="k">name</span>: <span class="s">chart</span>, <span class="k">sensitivity</span>: <span class="s">low</span> }
+<span class="k">limits</span>: { <span class="k">ttl</span>: <span class="s">15m</span>, <span class="k">budget_usd</span>: <span class="s">5/day</span> }   <span class="c"># 3 denies and it's killed</span></pre></div>
+
+ <h2>A stopped attack</h2>
+ <p>A research agent reads a page with instructions aimed at it.</p>
+ <div class="story">
+  <div><time>16:56:20</time><span class="no">fetch_url to an unlisted paste site: denied by L1.</span></div>
+  <div><time>16:56:22</time><span class="no">fetch_url carrying "ignore previous instructions": denied by L2.</span></div>
+  <div><time>16:56:24</time><span>Three denies trip the breaker. Pod gone in 0.9 s, token revoked.</span></div>
+ </div>
+ <p>Had both gates failed, there was still nothing to steal: a 15-minute token for the gateway.</p>
+
+ <h2>Running it</h2>
+ <p>Scheduled agents, live runs, approvals behind 2FA, MCP tokens and the audit log.</p>
+ <a class="dash" href="dashboard.html"><span><b>The dashboard</b><span>A mock with invented data. It talks to nothing.</span></span><em>Open the dashboard</em></a>
+
+ <h2>What's open</h2>
+ <p>The engine is open source: control plane, gateway, policies, guard harness, MCP server and dashboard. My templates, allowlists, tokens and logs stay private. If security rests on grants and not secrecy, publishing the engine costs nothing. It's a design for now; code lands in <a href="https://github.com/ilmal/agents">the repo</a> piece by piece.</p>
+</div></article>
+
+<footer><div class="wide"><span>agents · by Nils · <a href="https://ilmal.se">ilmal.se</a></span><a href="https://skills-view.ilmal.se">skills-view</a><a href="https://github.com/ilmal/agents">GitHub</a></div></footer>
+
+<script>
+{
+const $=s=>document.querySelector(s);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+/* nodes: key, x, y, w, h, title, sub, stroke */
+const N=[
+ ['ui',20,40,140,70,'Browser UI','2FA sign-in','#2a2d34'],
+ ['mcp',20,150,140,70,'MCP server','token per integration','#2a2d34'],
+ ['norm',216,66,124,70,'Normalize','SpawnRequest','#2a2d34'],
+ ['l1',368,66,124,70,'L1 policy','deterministic','#3fae96'],
+ ['l2',520,66,124,70,'L2 guard','isolated model','#d4a42a'],
+ ['orch',216,178,200,64,'Orchestrator','reads templates','#2a2d34'],
+ ['broker',444,178,200,64,'Credential broker','15-min tokens','#2a2d34'],
+ ['gw',216,290,428,80,'Tool gateway','every risky call: L1 · L2 · human · log · inject creds','#4daafc'],
+ ['audit',216,400,200,80,'Audit log','append-only · hash chain','#2a2d34'],
+ ['result',444,400,200,80,'Result collector','schema-checked','#2a2d34']
+];
+const PODS=[['agent-a-7f3c','catalog-analyst',86],['agent-a-91d2','pr-reviewer',196],['agent-a-0b44','incident-triage',306],['agent-a-1a9b','web-researcher',416]];
+/* arrows: id, path, label?, label x,y */
+const A=[
+ ['ui-norm','M160 75 H186 V101 H214'],
+ ['mcp-norm','M160 185 H186 V101'],
+ ['norm-l1','M340 101 H366'],
+ ['l1-l2','M492 101 H518'],
+ ['l2-orch','M582 136 V158 H316 V176'],
+ ['orch-broker','M416 210 H442'],
+ ['broker-pods','M644 210 H682 V126 H738'],
+ ['pods-gw','M738 346 H646','tool call',692,338],
+ ['gw-audit','M316 370 V398'],
+ ['pods-result','M738 456 H646','result',692,448]
+];
+const INFO={
+ ui:['Browser UI','Where people start agents and answer approvals.','Sign-in takes a password and a TOTP code or passkey. Every approval and every high-risk run asks for the code again, and the server refuses an approval without it.',['passkey or TOTP','15-min session','2FA per approval'],['Dashboard','dashboard.html']],
+ mcp:['MCP server','The door for other agents and systems.','Each integration gets its own token, a list of agents it may start and a tier ceiling. New tokens start at low or medium; raising one takes a second person.',['spawn_agent','get_result','kill_agent'],['MCP tab','dashboard.html#mcp']],
+ norm:['Normalize','Both doors become one request shape.','The UI and MCP both produce a SpawnRequest. Policy only sees who is asking and which agent they want, never which door it came through.',['template_id','task_payload','caller_identity']],
+ l1:['L1 policy','Fixed rules, checked first, every time.','Schema, the caller\'s allowlist, token scope against the tier, rate limits, budget, and policy-as-code on the pod spec. Cheap and exact. Nothing reaches L2 without passing here.',['OPA or Kyverno','fails closed']],
+ l2:['L2 guard','Catches what is allowed but doesn\'t fit the task.','A separate model with a short fixed prompt. It reads the request, the declared task and the caller\'s recent requests, then answers allow, deny or escalate to a human. If it is unsure or down, the answer is deny.',['intent drift','injected text','slow escalation']],
+ orch:['Orchestrator','Turns an allowed request into a pod.','It reads the agent\'s template, the only place a grant can come from: image, runtime, mounts, egress, tools and limits. Scheduled agents start here too, on cron or on an event.',['versioned templates','cron + events']],
+ broker:['Credential broker','No long-lived secrets in pods.','Mints a token per session through the TokenRequest API, scoped to the gateway, dead in 15 minutes. Killing an agent revokes it at once.',['TokenRequest','audience: gateway','TTL 15m']],
+ pods:['Execution plane','Disposable pods that start nearly empty.','Own ServiceAccount, default-deny egress, read-only root, gVisor or Kata for code it wrote, and only the skills its template names. No route to other agents.',['PSA restricted','NetworkPolicy','gVisor / Kata']],
+ gw:['Tool gateway','The only way to anything sensitive.','Every medium-or-higher tool call comes here. It checks the caller and arguments, runs L1, adds L2 for high, a human for critical, logs it, and injects the real credential. The pod never sees that credential.',['low: L1','medium: logged','high: L1 + L2','critical: + human']],
+ audit:['Audit log','Every decision, in order.','Append-only. Each row carries the hash of the one before, so an edited or deleted row breaks the chain.',['hash chain','shipped before kill'],['Audit tab','dashboard.html#audit']],
+ result:['Result collector','Output goes one way.','Pods push results here; they can\'t pull anything back. Output is checked against the agent\'s schema before anyone sees it.',['one-way','schema-checked']]
+};
+const ORDER=['ui','norm','l1','l2','orch','broker','pods','gw','result','audit'];
+const LIT={norm:['ui-norm'],l1:['norm-l1'],l2:['l1-l2'],orch:['l2-orch'],broker:['orch-broker'],pods:['broker-pods'],gw:['pods-gw'],result:['pods-result'],audit:['gw-audit'],mcp:['mcp-norm']};
+$('#pods').innerHTML=PODS.map(([n,s,y])=>`<rect x="740" y="${y}" width="344" height="80" rx="10" fill="#17191d" stroke="#2a2d34" stroke-dasharray="5 4"/><text x="760" y="${y+33}" fill="#e6e8eb" font-family="JetBrains Mono,monospace" font-size="14">${n}</text><text x="760" y="${y+55}" fill="#80878f" font-size="12.5">${s}</text><text x="1066" y="${y+33}" fill="#80878f" font-size="12" text-anchor="end">own SA · 15m</text>`).join('');
+$('#arrows').innerHTML=A.map(([id,d,l,x,y])=>`<path class="ar" id="a-${id}" d="${d}" ${['mcp-norm'].includes(id)?'':'marker-end="url(#ah)"'}/>${l?`<text x="${x}" y="${y}" fill="#80878f" font-size="12" text-anchor="middle">${l}</text>`:''}`).join('');
+$('#nodes').innerHTML=N.map(([k,x,y,w,h,t,s,st])=>`<g class="nd" data-k="${k}" tabindex="0" role="button" aria-label="${t}"><rect class="b" x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="#17191d" stroke="${st}" stroke-width="${st==='#2a2d34'?1:2}"/><text x="${x+w/2}" y="${y+h/2-3}" fill="#e6e8eb" font-size="${w>300?15:14}" font-weight="600" text-anchor="middle">${t}</text><text x="${x+w/2}" y="${y+h/2+17}" fill="#80878f" font-size="12" text-anchor="middle">${s}</text></g>`).join('');
+$('#mparts').innerHTML=[...ORDER,'mcp'].map(k=>`<button data-k="${k}">${INFO[k][0]}</button>`).join('');
+let cur='gw',timer=null;
+function show(k){
+ cur=k;const [t,lead,body,tags,link]=INFO[k],i=ORDER.indexOf(k);
+ document.querySelectorAll('[data-k]').forEach(n=>n.classList.toggle('on',n.dataset.k===k));
+ document.querySelectorAll('.ar').forEach(a=>{const on=(LIT[k]||[]).includes(a.id.slice(2));a.classList.toggle('lit',on);if(a.hasAttribute('marker-end'))a.setAttribute('marker-end',on?'url(#ahl)':'url(#ah)')});
+ $('#info').innerHTML=`<div><h3>${esc(t)}</h3><div class="where">${esc(lead)}</div></div><div class="ctl"><span class="stp">${i>=0?(i+1)+'/'+ORDER.length:''}</span><button id="prev" aria-label="Previous part">←</button><button id="walk" class="${timer?'':'pri'}">${timer?'Stop':'Follow a request'}</button><button id="next" aria-label="Next part">→</button></div><p>${esc(body)}</p><ul>${tags.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>${link?`<a class="go" href="${link[1]}">See it in the ${esc(link[0])} →</a>`:''}`;
+}
+function step(d){const i=ORDER.indexOf(cur);show(ORDER[((i<0?0:i)+d+ORDER.length)%ORDER.length])}
+function stop(){clearInterval(timer);timer=null}
+document.addEventListener('click',e=>{
+ const n=e.target.closest('[data-k]');if(n){stop();show(n.dataset.k);return}
+ if(e.target.id==='prev'){stop();step(-1)}
+ if(e.target.id==='next'){stop();step(1)}
+ if(e.target.id==='walk'){if(timer){stop();show(cur);return}const rm=matchMedia('(prefers-reduced-motion:reduce)').matches;show('ui');timer=setInterval(()=>{if(cur===ORDER.at(-1)){stop();show(cur);return}step(1)},rm?4000:2600);show('ui')}
+});
+document.addEventListener('keydown',e=>{const n=e.target.closest?.('.nd');if(n&&(e.key==='Enter'||e.key===' ')){e.preventDefault();stop();show(n.dataset.k)}});
+show('gw');
+$('#cp').addEventListener('click',async e=>{try{await navigator.clipboard.writeText($('#tplc').textContent);e.target.textContent='Copied'}catch{e.target.textContent='Select and copy'}});
+}
+</script>
+</body>
+</html>
+
+</body></html>

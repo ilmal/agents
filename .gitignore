@@ -1,0 +1,7 @@
+/target
+# Deployment config is private: keep it in the cluster or a private repo.
+/control.yaml
+/config/
+/deploy/private/
+*.local.yaml
+.env

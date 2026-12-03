@@ -1,0 +1,14 @@
+# Aggregate analysis over a read-only database view. High tier: every
+# query passes both layers at the gateway.
+id: catalog-analyst
+version: 1
+tier: high
+purpose: Aggregate sales analysis by title and region; never individual customers
+image: registry.example/agents/runner:0.1.0
+runtime: { kind: standard }
+skills: [sql-readonly]
+egress: [llm-api, tool-gateway]
+tools:
+  - { name: db-query-ro, sensitivity: high }
+  - { name: chart, sensitivity: low }
+resources: { cpu: 500m, memory: 512Mi }

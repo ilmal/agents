@@ -1,0 +1,19 @@
+[package]
+name = "agents-core"
+version = "0.1.0"
+description = "Domain model, deterministic policy (L1), manifest renderer and audit chain for the restricted agent system."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hex = "0.4.3"
+k8s-openapi = { version = "0.26", features = ["v1_32"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_yaml_ng = "0.10.0"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+
+[lints]
+workspace = true

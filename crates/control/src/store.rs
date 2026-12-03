@@ -1,0 +1,421 @@
+//! Postgres store: agents, spawn attempts, approvals and the audit chain.
+//! Queries are checked at runtime (no compile-time database needed).
+
+use agents_core::audit::{self, Entry, NewEntry};
+use agents_core::policy::Usage;
+use serde::Serialize;
+use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::Row;
+use time::OffsetDateTime;
+
+/// Embedded migrations from `migrations/`.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Advisory lock key that serializes audit appends.
+const AUDIT_LOCK: i64 = 0x6167_656e_7473; // "agents"
+
+/// Store error.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// Database.
+    #[error("database: {0}")]
+    Db(#[from] sqlx::Error),
+    /// Migration.
+    #[error("migration: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+    /// Stored JSON didn't parse.
+    #[error("stored json: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Lifecycle of an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// Waiting for a person to approve the spawn.
+    Parked,
+    /// Objects applied, pod not yet reported running.
+    Starting,
+    /// Pod running.
+    Running,
+    /// Finished and its result collected.
+    Done,
+    /// Failed to start or crashed.
+    Failed,
+    /// Killed by an operator.
+    Killed,
+    /// A parked spawn that a person denied.
+    Denied,
+}
+
+impl Status {
+    /// Database value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Parked => "parked",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+            Self::Denied => "denied",
+        }
+    }
+    /// Whether the agent may still hold cluster objects.
+    #[must_use]
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Starting | Self::Running)
+    }
+}
+
+/// An agent row.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentRow {
+    /// Agent id.
+    pub id: String,
+    /// Template id.
+    pub template_id: String,
+    /// Template version at spawn.
+    pub template_version: i32,
+    /// Tier at spawn.
+    pub tier: String,
+    /// Who spawned it.
+    pub caller: String,
+    /// Current status.
+    pub status: String,
+    /// The normalized spawn request.
+    pub request: serde_json::Value,
+    /// Granted capabilities.
+    pub granted: Vec<String>,
+    /// Created.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Last heartbeat from the agent, if any.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_heartbeat: Option<OffsetDateTime>,
+}
+
+/// An approval row.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalRow {
+    /// Id.
+    pub id: i64,
+    /// Agent concerned.
+    pub agent_id: String,
+    /// `spawn` or `tool`.
+    pub kind: String,
+    /// Tool name for tool approvals.
+    pub tool: Option<String>,
+    /// Arguments or request.
+    pub args: serde_json::Value,
+    /// Risk level.
+    pub level: String,
+    /// Why it was parked.
+    pub reason: String,
+    /// Created.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// `approved` / `denied`, once decided.
+    pub decision: Option<String>,
+    /// Who decided.
+    pub decided_by: Option<String>,
+}
+
+/// Handle to the database.
+#[derive(Clone)]
+pub struct Store {
+    pool: PgPool,
+}
+
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+impl Store {
+    /// Connect and run migrations.
+    pub async fn connect(url: &str) -> Result<Self, StoreError> {
+        let pool = PgPoolOptions::new().max_connections(10).connect(url).await?;
+        MIGRATOR.run(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    /// Counters for L1.
+    pub async fn usage(&self, caller: &str) -> Result<Usage, StoreError> {
+        let row = sqlx::query(
+            "SELECT
+               (SELECT count(*) FROM spawn_attempts WHERE caller = $1 AND at > now() - interval '1 hour') AS hour,
+               (SELECT count(*) FROM agents WHERE caller = $1 AND status IN ('starting','running','parked')) AS live",
+        )
+        .bind(caller)
+        .fetch_one(&self.pool)
+        .await?;
+        let hour: i64 = row.try_get("hour")?;
+        let live: i64 = row.try_get("live")?;
+        Ok(Usage {
+            spawns_last_hour: u32::try_from(hour).unwrap_or(u32::MAX),
+            running: u32::try_from(live).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Record an attempt; returns its id.
+    pub async fn record_attempt(&self, caller: &str, request: &serde_json::Value) -> Result<i64, StoreError> {
+        let id: i64 = sqlx::query_scalar("INSERT INTO spawn_attempts (caller, request) VALUES ($1, $2) RETURNING id")
+            .bind(caller)
+            .bind(request)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(id)
+    }
+
+    /// Set an attempt's outcome.
+    pub async fn finish_attempt(&self, id: i64, outcome: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE spawn_attempts SET outcome = $2 WHERE id = $1").bind(id).bind(outcome).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// The caller's most recent attempts before `before_id`, newest first.
+    pub async fn recent_attempts(&self, caller: &str, before_id: i64, n: i64) -> Result<Vec<serde_json::Value>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT at, request, outcome FROM spawn_attempts WHERE caller = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
+        )
+        .bind(caller)
+        .bind(before_id)
+        .bind(n)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                let at: OffsetDateTime = r.try_get("at")?;
+                let request: serde_json::Value = r.try_get("request")?;
+                let outcome: Option<String> = r.try_get("outcome")?;
+                Ok(serde_json::json!({
+                    "at": at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
+                    "request": request,
+                    "outcome": outcome,
+                }))
+            })
+            .collect()
+    }
+
+    /// Append to the audit chain. Serialized with an advisory lock so two
+    /// writers can't fork the chain.
+    pub async fn audit(&self, source: &str, agent: Option<&str>, event: &str, detail: serde_json::Value) -> Result<Entry, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(AUDIT_LOCK).execute(&mut *tx).await?;
+        let last = sqlx::query("SELECT seq, at, source, agent, event, detail, prev, hash FROM audit ORDER BY seq DESC LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|r| row_to_entry(&r))
+            .transpose()?;
+        let e = audit::next(
+            last.as_ref(),
+            NewEntry { at: now_rfc3339(), source: source.into(), agent: agent.map(Into::into), event: event.into(), detail },
+        );
+        sqlx::query("INSERT INTO audit (seq, at, source, agent, event, detail, prev, hash) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(i64::try_from(e.seq).unwrap_or(i64::MAX))
+            .bind(&e.at)
+            .bind(&e.source)
+            .bind(&e.agent)
+            .bind(&e.event)
+            .bind(serde_json::to_string(&e.detail)?)
+            .bind(&e.prev)
+            .bind(&e.hash)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(e)
+    }
+
+    /// Audit entries with `seq > after`, oldest first.
+    pub async fn audit_page(&self, after: i64, limit: i64, agent: Option<&str>) -> Result<Vec<Entry>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT seq, at, source, agent, event, detail, prev, hash FROM audit
+             WHERE seq > $1 AND ($3::text IS NULL OR agent = $3) ORDER BY seq LIMIT $2",
+        )
+        .bind(after)
+        .bind(limit)
+        .bind(agent)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_entry).collect()
+    }
+
+    /// The whole chain, for verification.
+    pub async fn audit_all(&self) -> Result<Vec<Entry>, StoreError> {
+        let rows = sqlx::query("SELECT seq, at, source, agent, event, detail, prev, hash FROM audit ORDER BY seq")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(row_to_entry).collect()
+    }
+
+    /// Insert a new agent, unless the caller already has `max_live` live
+    /// agents. Counting and inserting happen under a per-caller lock, so
+    /// concurrent spawns can't both slip under the limit while L2 runs.
+    /// Returns whether the row was inserted.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_agent(
+        &self,
+        id: &str,
+        template_id: &str,
+        template_version: u32,
+        tier: &str,
+        caller: &str,
+        status: Status,
+        request: &serde_json::Value,
+        granted: &[String],
+        max_live: u32,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))").bind(caller).execute(&mut *tx).await?;
+        let live: i64 = sqlx::query_scalar("SELECT count(*) FROM agents WHERE caller = $1 AND status IN ('starting','running','parked')")
+            .bind(caller)
+            .fetch_one(&mut *tx)
+            .await?;
+        if live >= i64::from(max_live) {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO agents (id, template_id, template_version, tier, caller, status, request, granted)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+        )
+        .bind(id)
+        .bind(template_id)
+        .bind(i32::try_from(template_version).unwrap_or(i32::MAX))
+        .bind(tier)
+        .bind(caller)
+        .bind(status.as_str())
+        .bind(request)
+        .bind(granted)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Move an agent to `to` only if it is currently in one of `from`.
+    /// Returns whether the row changed, so concurrent kills/approvals race safely.
+    pub async fn transition(&self, id: &str, from: &[Status], to: Status) -> Result<bool, StoreError> {
+        let from: Vec<&str> = from.iter().map(|s| s.as_str()).collect();
+        let n = sqlx::query("UPDATE agents SET status = $3, updated_at = now() WHERE id = $1 AND status = ANY($2)")
+            .bind(id)
+            .bind(&from)
+            .bind(to.as_str())
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n == 1)
+    }
+
+    /// One agent.
+    pub async fn agent(&self, id: &str) -> Result<Option<AgentRow>, StoreError> {
+        let r = sqlx::query(AGENT_SELECT_ONE).bind(id).fetch_optional(&self.pool).await?;
+        r.as_ref().map(row_to_agent).transpose()
+    }
+
+    /// Agents, newest first; only `caller`'s when given.
+    pub async fn agents(&self, caller: Option<&str>, limit: i64) -> Result<Vec<AgentRow>, StoreError> {
+        let rows = sqlx::query(AGENT_SELECT_MANY).bind(caller).bind(limit).fetch_all(&self.pool).await?;
+        rows.iter().map(row_to_agent).collect()
+    }
+
+    /// Park something for a person.
+    pub async fn insert_approval(
+        &self,
+        agent_id: &str,
+        kind: &str,
+        tool: Option<&str>,
+        args: &serde_json::Value,
+        level: &str,
+        reason: &str,
+    ) -> Result<i64, StoreError> {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO approvals (agent_id, kind, tool, args, level, reason) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
+        )
+        .bind(agent_id)
+        .bind(kind)
+        .bind(tool)
+        .bind(args)
+        .bind(level)
+        .bind(reason)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Undecided approvals, oldest first.
+    pub async fn open_approvals(&self) -> Result<Vec<ApprovalRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, agent_id, kind, tool, args, level, reason, created_at, decision, decided_by
+             FROM approvals WHERE decided_at IS NULL ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_approval).collect()
+    }
+
+    /// Decide an approval exactly once. `None` if already decided or missing.
+    pub async fn decide(&self, id: i64, approved: bool, by: &str) -> Result<Option<ApprovalRow>, StoreError> {
+        let r = sqlx::query(
+            "UPDATE approvals SET decided_at = now(), decision = $2, decided_by = $3
+             WHERE id = $1 AND decided_at IS NULL
+             RETURNING id, agent_id, kind, tool, args, level, reason, created_at, decision, decided_by",
+        )
+        .bind(id)
+        .bind(if approved { "approved" } else { "denied" })
+        .bind(by)
+        .fetch_optional(&self.pool)
+        .await?;
+        r.as_ref().map(row_to_approval).transpose()
+    }
+}
+
+const AGENT_SELECT_ONE: &str = "SELECT id, template_id, template_version, tier, caller, status, request, granted, created_at, last_heartbeat FROM agents WHERE id = $1";
+const AGENT_SELECT_MANY: &str = "SELECT id, template_id, template_version, tier, caller, status, request, granted, created_at, last_heartbeat FROM agents WHERE ($1::text IS NULL OR caller = $1) ORDER BY created_at DESC LIMIT $2";
+
+fn row_to_entry(r: &sqlx::postgres::PgRow) -> Result<Entry, StoreError> {
+    let seq: i64 = r.try_get("seq")?;
+    let detail: String = r.try_get("detail")?;
+    Ok(Entry {
+        seq: u64::try_from(seq).unwrap_or_default(),
+        at: r.try_get("at")?,
+        source: r.try_get("source")?,
+        agent: r.try_get("agent")?,
+        event: r.try_get("event")?,
+        detail: serde_json::from_str(&detail)?,
+        prev: r.try_get("prev")?,
+        hash: r.try_get("hash")?,
+    })
+}
+
+fn row_to_agent(r: &sqlx::postgres::PgRow) -> Result<AgentRow, StoreError> {
+    Ok(AgentRow {
+        id: r.try_get("id")?,
+        template_id: r.try_get("template_id")?,
+        template_version: r.try_get("template_version")?,
+        tier: r.try_get("tier")?,
+        caller: r.try_get("caller")?,
+        status: r.try_get("status")?,
+        request: r.try_get("request")?,
+        granted: r.try_get("granted")?,
+        created_at: r.try_get("created_at")?,
+        last_heartbeat: r.try_get("last_heartbeat")?,
+    })
+}
+
+fn row_to_approval(r: &sqlx::postgres::PgRow) -> Result<ApprovalRow, StoreError> {
+    Ok(ApprovalRow {
+        id: r.try_get("id")?,
+        agent_id: r.try_get("agent_id")?,
+        kind: r.try_get("kind")?,
+        tool: r.try_get("tool")?,
+        args: r.try_get("args")?,
+        level: r.try_get("level")?,
+        reason: r.try_get("reason")?,
+        created_at: r.try_get("created_at")?,
+        decision: r.try_get("decision")?,
+        decided_by: r.try_get("decided_by")?,
+    })
+}

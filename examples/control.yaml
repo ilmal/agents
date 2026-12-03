@@ -1,0 +1,44 @@
+# Example control-plane config. Your real one is private: it names nodes,
+# egress peers and token hashes. Keep it in the cluster (Secret/ConfigMap).
+bind: 0.0.0.0:8080
+database_url_file: /secrets/database-url
+templates_dir: /config/templates
+spawner: dry-run            # kube | dry-run
+
+render:
+  namespace: agents-exec
+  node_selector: {}         # e.g. { node-role.example/agents: "true" }
+  gateway_target: tool-gateway
+  gateway_url: http://gateway.agents-control.svc:8080
+  token_audience: tool-gateway
+  token_seconds: 600        # Kubernetes minimum; the kubelet rotates it
+  egress:
+    tool-gateway:
+      namespace_labels: { kubernetes.io/metadata.name: agents-control }
+      pod_labels: { app: agents-gateway }
+      port: 8080
+    llm-api:
+      namespace_labels: { kubernetes.io/metadata.name: llm }
+      pod_labels: { app: llm-router }
+      port: 8000
+
+guard:
+  url: http://llm-router.llm.svc:8000/v1/messages
+  model: judge-model-from-a-different-family
+  timeout_secs: 20
+
+callers:
+  - id: user:operator
+    kind: user
+    # sha256 of the bearer token: printf %s "$TOKEN" | sha256sum
+    token_sha256: 0000000000000000000000000000000000000000000000000000000000000000
+    scopes: ["spawn:*", "approve:critical", "kill:own"]
+    policy: { templates: any, max_spawns_per_hour: 30, max_running: 5 }
+  - id: mcp:ci-bot
+    kind: mcp
+    token_sha256: 1111111111111111111111111111111111111111111111111111111111111111
+    scopes: ["spawn:tier<=medium", "read:agents", "kill:own"]
+    policy:
+      templates: [docs-summarizer]
+      max_spawns_per_hour: 20
+      max_running: 2

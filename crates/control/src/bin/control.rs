@@ -1,0 +1,64 @@
+//! `agents-control CONFIG.yaml`: start the control plane.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use agents_control::api::{router, AppState};
+use agents_control::config::{load_templates, Config, SpawnerMode};
+use agents_control::guard_client::Guard;
+use agents_control::orchestrator::Orchestrator;
+use agents_control::spawner::Spawner;
+use agents_control::store::Store;
+use agents_core::policy::ClusterCaps;
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .json()
+        .init();
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "fatal");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let path: PathBuf = std::env::args_os().nth(1).map_or_else(|| "/config/control.yaml".into(), PathBuf::from);
+    let cfg = Config::load(&path)?;
+    let templates = load_templates(&cfg.templates_dir)?;
+    let db_url = std::fs::read_to_string(&cfg.database_url_file)?.trim().to_owned();
+    let store = Store::connect(&db_url).await?;
+
+    let spawner = match cfg.spawner {
+        SpawnerMode::Kube => Spawner::kube(cfg.render.namespace.clone()).await?,
+        SpawnerMode::DryRun => Spawner::DryRun,
+    };
+    let cluster = ClusterCaps { runtime_classes: spawner.runtime_classes().await? };
+    let guard = Guard::new(cfg.guard.clone())?;
+    if !guard.configured() {
+        tracing::warn!("no guard configured: every spawn will be denied at L2 (fail closed)");
+    }
+    tracing::info!(
+        templates = templates.len(),
+        callers = cfg.callers.len(),
+        runtime_classes = ?cluster.runtime_classes,
+        spawner = ?cfg.spawner,
+        "starting"
+    );
+
+    let orch = Arc::new(Orchestrator { store, templates, render: cfg.render.clone(), spawner, guard, cluster });
+    let bind = cfg.bind.clone();
+    let app = router(AppState { orch, cfg: Arc::new(cfg) });
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    tracing::info!(%bind, "listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
