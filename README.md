@@ -1,56 +1,213 @@
-# agents
+<p align="center">
+  <img src="site/logo.svg" width="88" height="88" alt="agents logo">
+</p>
 
-A control plane that spawns AI agents in throwaway Kubernetes pods with
-**only** the permissions a template grants. Every spawn request, and every
-risky tool call, passes two independent checks before it runs.
+<h1 align="center">agents</h1>
 
-> The blast radius of a compromised agent is exactly the permissions it was
-> granted at spawn time, and nothing more. The model is not a security boundary.
+<p align="center">
+  <b>Claude agents that can't reach past their job.</b><br>
+  Each agent runs in a throwaway Kubernetes pod with only what its template grants.<br>
+  Every spawn, and every risky tool call, is checked twice before it runs.
+</p>
 
-Status: **early, being built in the open.** The core and the control-plane
-API work and are tested. The tool gateway is next. Not ready for use.
+<p align="center">
+  <a href="https://agents.ilmal.se"><b>Read the write-up →</b></a>
+  &nbsp;·&nbsp;
+  <a href="#quick-start">Quick start</a>
+  &nbsp;·&nbsp;
+  <a href="#how-it-works">How it works</a>
+  &nbsp;·&nbsp;
+  <a href="#status">Status</a>
+</p>
+
+<p align="center">
+  <img alt="Rust" src="https://img.shields.io/badge/rust-2024-dea584?logo=rust&logoColor=white">
+  <img alt="Kubernetes" src="https://img.shields.io/badge/kubernetes-1.32-326ce5?logo=kubernetes&logoColor=white">
+  <img alt="Postgres" src="https://img.shields.io/badge/postgres-16-336791?logo=postgresql&logoColor=white">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
+  <img alt="Status: early" src="https://img.shields.io/badge/status-early-orange">
+</p>
+
+---
+
+## The rule
+
+> **A compromised agent can reach exactly what it was granted at spawn time, and nothing more.**
+> The model is not a security boundary.
+
+An agent that reads web pages can be told what to do by a web page. An agent
+holding a database password can be talked into using it for something else.
+Prompts don't hold that line, so this project builds the box around the agent
+instead: templates, a deterministic policy, a separate judge model, and pods
+that start with almost nothing.
 
 ## How it works
 
-- **Two planes.** The control plane is trusted and never runs agent code.
-  Agents run in a separate namespace, one pod each, and can reach only the
-  tool gateway and the hosts their template names.
-- **Templates are the only source of permissions.** A versioned YAML file
-  sets the tier, image, runtime, skills, egress targets and tools. A spawn
-  request can't ask for anything the template doesn't list.
-- **L1, deterministic.** Pure, unit-tested Rust: the template exists and is
-  in the caller's allowlist, the tier is within the caller's scope,
-  requested capabilities are grantable, code execution has a sandbox, the
-  payload is bounded, callbacks are https to allowed hosts, rate and
-  concurrency limits hold. Every check runs, so the audit log has every reason.
-- **L2, semantic.** A separate judge model with a fixed prompt reads the
-  request plus the caller's recent requests and answers allow, deny or
-  escalate. If it is missing, slow or unparseable, the answer is deny.
-  Critical templates always wait for a person, even when both layers allow.
-- **Pods.** Each agent gets its own ServiceAccount with no Kubernetes API
-  token, a default-deny NetworkPolicy plus an allowlist, the restricted
-  security profile (non-root, read-only root, all capabilities dropped,
-  seccomp), and one credential: a projected token valid only at the gateway.
-  No Role or RoleBinding is ever created, so the control plane itself never
-  needs rights to grant rights.
-- **Code execution** is a separate grant that requires a sandboxed
-  `RuntimeClass` (gVisor). If the cluster has none, the grant is refused.
-- **Audit.** Every decision is appended to a hash-chained log in Postgres.
-  The app's database role can INSERT into it but can't UPDATE, DELETE or TRUNCATE it.
-- **Runs are never cut short automatically.** Stalls raise alarms; a person
-  pulls the kill switch, which deletes the pod and so voids its token.
+```mermaid
+flowchart LR
+    subgraph doors[Callers]
+        UI[Operator]
+        MCP[MCP integration]
+    end
+    subgraph cp[Control plane · trusted · runs no agent code]
+        L1[L1 policy<br/>deterministic Rust]
+        L2[L2 judge<br/>separate model]
+        ORCH[Orchestrator]
+        GW[Tool gateway]
+        AUD[(Audit log<br/>hash chain)]
+    end
+    subgraph ep[Execution plane · untrusted · disposable]
+        P1[agent pod]
+        P2[agent pod]
+    end
+    UI --> L1
+    MCP --> L1
+    L1 --> L2 --> ORCH --> P1 & P2
+    P1 -- every model / tool call --> GW
+    P2 --> GW
+    GW --> L1
+    L1 -.-> AUD
+    L2 -.-> AUD
+    ORCH -.-> AUD
+```
 
-## Layout
+1. **A spawn request comes in.** Who is asking comes from the bearer token,
+   never from the request body. Operators and MCP integrations become the same
+   `SpawnRequest`.
+2. **L1, deterministic.** Pure, unit-tested Rust runs every check and records
+   every reason: the template exists and is in the caller's allowlist, its tier
+   is within the caller's scope, requested capabilities are grantable, code
+   execution has a sandbox, the payload is bounded, callbacks are https to
+   allowed hosts, rate and concurrency limits hold.
+3. **L2, semantic.** A judge from a different model family reads the request
+   and the caller's recent requests with a fixed, public prompt. Everything
+   from the caller is passed as data. It answers allow, deny or escalate. If
+   it is missing, slow or unparseable, the answer is **deny**.
+4. **Critical templates wait for a person**, even when both layers allow.
+5. **The pod starts nearly empty** (see below) and talks only to the tool
+   gateway, which holds the real credentials and checks each risky call the
+   same way.
+6. **Everything lands in the audit log**: append-only, hash-chained, verifiable.
+
+## What an agent pod gets
+
+| | |
+|---|---|
+| Identity | Its own ServiceAccount, no Kubernetes API token mounted, **no Role or RoleBinding ever** |
+| Network | Default-deny NetworkPolicy; egress to DNS and the tool gateway only |
+| Process | Restricted profile: non-root, read-only root filesystem, all capabilities dropped, seccomp `RuntimeDefault`, `restartPolicy: Never` |
+| Credential | One projected token, valid only at the gateway (audience-bound, short-lived, rotated by the kubelet). Deleting the pod voids it |
+| Secrets | None. Model and tool credentials stay in the gateway |
+| Code execution | A separate grant that requires a sandboxed `RuntimeClass` (gVisor). No sandbox in the cluster: refused |
+| Lifetime | Runs are never cut short automatically. Stalls raise alerts; a person pulls the kill switch |
+
+Because the control plane never creates Roles, it never needs the right to
+grant rights. In the cluster, Pod Security Admission (`restricted`) and a
+ResourceQuota back up what the code enforces.
+
+## Templates are the only source of permissions
+
+A versioned YAML file sets the tier, image, runtime, skills, egress and tools.
+A spawn request can't ask for anything the template doesn't list, and an
+invalid template stops the control plane from starting.
+
+```yaml
+id: docs-summarizer
+version: 1
+tier: medium
+purpose: Summarize an internal document and post the summary as a comment
+image: registry.example/agents/runner:0.1.0
+runtime: { kind: standard }
+skills: [summarize]
+egress: [llm-api, tool-gateway]
+tools:
+  - { name: read-doc, sensitivity: low }
+  - { name: post-comment, sensitivity: medium }
+```
+
+More in [`examples/templates/`](examples/templates), including a critical
+template that always waits for a person and one that may run code only in a
+sandbox.
+
+| Tier | Spawn | Tool calls |
+|---|---|---|
+| low / medium | L1 + L2 | L1, logged |
+| high | L1 + L2 | L1 + L2 |
+| critical | L1 + L2 + a person | L1 + L2 + a person |
+
+## The audit log
+
+Every decision is a row whose hash covers the previous row's hash. The app's
+database role can `INSERT` but not `UPDATE`, `DELETE` or `TRUNCATE`
+([`deploy/roles.sql`](deploy/roles.sql)). `GET /v1/audit/verify` re-hashes the
+chain and names the first row that was changed. Its known limit: removing rows
+from the end can't be detected from the chain alone, so keep an off-site copy
+of the head hash.
+
+## Quick start
+
+You need Rust (2024 edition) and, for the end-to-end tests, Docker.
+
+```sh
+git clone https://github.com/ilmal/agents && cd agents
+cargo test                                   # core policy, renderer, audit, site
+
+# end-to-end against a real Postgres
+docker run -d --rm --name pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55439:5432 postgres:16-alpine
+AGENTS_TEST_PG=postgres://postgres:test@127.0.0.1:55439/postgres cargo test
+
+# images
+docker build --target control -t agents-control .
+docker build --target site    -t agents-site .
+```
+
+Start from [`examples/control.yaml`](examples/control.yaml) for config. Set
+`spawner: dry-run` to see the Kubernetes objects each spawn would create
+without touching a cluster. Real configs, templates and tokens stay private:
+keep them in your cluster, not in a fork of this repo.
+
+## API
+
+All routes except `/healthz` need `Authorization: Bearer <token>`.
+
+| Route | |
+|---|---|
+| `POST /v1/spawn` | `{template_id, task_payload, callback_url?, requested_capabilities?}` → spawned, parked or denied |
+| `GET /v1/agents`, `GET /v1/agents/{id}` | Your agents (operators: all), with their audit trail |
+| `POST /v1/agents/{id}/kill` | Delete the pod, void its token |
+| `GET /v1/approvals`, `POST /v1/approvals/{id}` | Parked items; `{approve: bool}` |
+| `GET /v1/audit`, `GET /v1/audit/verify` | Operators only |
+| `GET /v1/templates` | Templates you may spawn |
+
+## Status
+
+Early, built in the open. What exists today:
+
+- [x] **Core**: domain types, L1 policy with red-team tests, L1+L2 combination that fails closed, pod renderer, audit chain
+- [x] **Control plane**: API, orchestrator, judge client, Kubernetes spawner, Postgres store with an INSERT-only audit role
+- [x] **Site**: write-up for everyone, dashboard for operator networks
+- [ ] **Tool gateway**: the only path for model and tool calls, with per-agent budgets
+- [ ] **`agentsctl`**: kill, approve, deny, audit verify from the terminal
+- [ ] **Heartbeat and stall alerts**
+- [ ] **Pinned skill bundles**: skills checked out at a commit SHA, mounted read-only
+- [ ] **MCP door**: spawn from MCP clients, limited to an allowlist of templates per token
+- [ ] **gVisor**: sandboxed code execution
+
+## Repository layout
 
 | Path | What |
 |---|---|
-| `crates/core` | Domain types, L1 policy, L1+L2 combination, pod renderer, audit chain. Pure; no I/O. |
-| `crates/control` | Control-plane API (axum), orchestrator, guard client, Kubernetes spawner, Postgres store. |
-| `crates/site` | Serves the write-up or the dashboard in `site/`, by network. |
-| `examples/` | Example templates and config on made-up workloads. They are tested to load. |
-| `deploy/roles.sql` | The INSERT-only audit role. |
+| [`crates/core`](crates/core) | Domain types, L1 policy, L1+L2 combination, pod renderer, audit chain. Pure; no I/O |
+| [`crates/control`](crates/control) | Control-plane API (axum), orchestrator, judge client, Kubernetes spawner, Postgres store |
+| [`crates/site`](crates/site) | Serves the write-up or the dashboard from [`site/`](site), by network |
+| [`examples/`](examples) | Templates and config on made-up workloads, tested to load and render |
+| [`deploy/roles.sql`](deploy/roles.sql) | The INSERT-only audit role |
 
-## Site and dashboard
+The lints are strict: no `unwrap`, `expect`, `panic`, indexing or `as` casts
+outside tests.
+
+<details>
+<summary><b>The site and the operator network</b></summary>
 
 `agents-site` serves one of two pages, chosen by where the request comes
 from: clients inside an operator network get the dashboard, everyone else
@@ -60,45 +217,21 @@ about a particular network lives in this repo:
 
 | Env | |
 |---|---|
-| `OPERATOR_NETWORKS` | Comma-separated CIDRs treated as operators, e.g. your VPN range. Unset: nobody. |
-| `TRUSTED_PROXIES` | CIDRs of reverse proxies whose `X-Forwarded-For` is believed (rightmost entry only). Unset: the header is ignored. |
+| `OPERATOR_NETWORKS` | Comma-separated CIDRs treated as operators, e.g. your VPN range. Unset: nobody |
+| `TRUSTED_PROXIES` | CIDRs of reverse proxies whose `X-Forwarded-For` is believed (rightmost entry only). Unset: the header is ignored |
 
 One way to deploy it: a public tunnel or ingress to the pod for everyone, and
-split DNS on the VPN pointing the same hostname at a VPN-only reverse proxy
-that overwrites `X-Forwarded-For`. The page choice is UX only; real data sits
-behind the control-plane API and its tokens. The dashboard currently shows
-mock data.
+a VPN-only reverse proxy for the same hostname that overwrites
+`X-Forwarded-For`. The page choice is UX only; real data sits behind the
+control-plane API and its tokens. The dashboard currently shows mock data.
 
 The pages in `site/` come from a design tool, with two local changes:
 `dashboard.html` reads `<meta name="agents-network">`, which the server
 injects (`agents-site` refuses to start without it), and each page has a
 small large-screen style block marked `local: large screens`.
 
-## API
-
-All routes except `/healthz` need `Authorization: Bearer <token>`. Who you
-are comes from the token, never from the request body.
-
-| Route | |
-|---|---|
-| `POST /v1/spawn` | `{template_id, task_payload, callback_url?, requested_capabilities?}` |
-| `GET /v1/agents`, `GET /v1/agents/{id}` | Your agents (operators: all), with their audit trail |
-| `POST /v1/agents/{id}/kill` | Delete the pod, void its token |
-| `GET /v1/approvals`, `POST /v1/approvals/{id}` | Parked items; `{approve: bool}` |
-| `GET /v1/audit`, `GET /v1/audit/verify` | Operators only |
-| `GET /v1/templates` | Templates you may spawn |
-
-## Develop
-
-```sh
-cargo test                        # core + example checks
-docker run -d --rm --name pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55439:5432 postgres:16-alpine
-AGENTS_TEST_PG=postgres://postgres:test@127.0.0.1:55439/postgres cargo test   # + end-to-end
-```
-
-The lints are strict: no `unwrap`, `expect`, `panic`, indexing or `as` casts
-outside tests.
+</details>
 
 ## License
 
-MIT
+[MIT](LICENSE)
