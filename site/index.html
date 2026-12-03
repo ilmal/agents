@@ -36,6 +36,9 @@ header{padding:clamp(40px,6vw,76px) 0 8px}
 .kick{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
 .chip{font:500 13px var(--ui);color:var(--ink2);border:1px solid var(--ln);border-radius:999px;padding:3px 11px}
 .chip.b{color:var(--acc2);border-color:rgba(77,170,252,.4)}
+a.chip{text-decoration:none;display:inline-flex;align-items:center;gap:4px;min-height:28px;transition:background .15s,border-color .15s}
+a.chip:hover{background:rgba(77,170,252,.12);border-color:var(--acc2)}
+a.chip:focus-visible{outline:2px solid var(--acc2);outline-offset:2px}
 h1{font:700 clamp(34px,5vw,52px)/1.05 var(--disp);letter-spacing:-.03em;margin:0 0 16px;text-wrap:balance}
 .dek{font-size:clamp(18px,1.8vw,20px);line-height:1.55;color:var(--ink2);margin:0 0 22px}
 .by{display:flex;align-items:center;gap:12px;font-size:14.5px;color:var(--ink3)}
@@ -113,7 +116,7 @@ footer a{color:var(--ink2)}
 <nav class="nav"><div class="wide"><a class="brand" href="#top"><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="6" fill="none" stroke="#6e7681" stroke-width="2" stroke-dasharray="4 3"/><circle cx="16" cy="16" r="5" fill="#4daafc"/></svg>agents</a><div class="tabsw" aria-label="Pages"><a href="index.html" class="on" aria-current="page">Write-up</a><a href="dashboard.html">Dashboard</a></div><a class="gh" href="https://github.com/ilmal/agents">GitHub</a></div></nav>
 
 <header id="top"><div class="col">
- <div class="kick"><span class="chip b">Open source</span><span class="chip">Claude</span><span class="chip">Kubernetes</span></div>
+ <div class="kick"><a class="chip b" href="https://github.com/ilmal/agents" aria-label="Open source: the code on GitHub">Open source <span aria-hidden="true">↗</span></a><span class="chip">Claude</span><span class="chip">Kubernetes</span></div>
  <h1>Claude agents that can't reach past their job</h1>
  <p class="dek">Each agent runs in a throwaway pod with only what its template grants. Every risky call is checked twice before it runs.</p>
  <div class="by"><span class="av" aria-hidden="true">N</span><span><b>Nils</b> · <a href="https://ilmal.se">ilmal.se</a> · December 2026 · 3 min read</span></div>
