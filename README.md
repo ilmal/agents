@@ -244,7 +244,14 @@ about a particular network lives in this repo:
 One way to deploy it: a public tunnel or ingress to the pod for everyone, and
 a VPN-only reverse proxy for the same hostname that overwrites
 `X-Forwarded-For`. The page choice is UX only; real data sits behind the
-control-plane API and its tokens. The dashboard currently shows mock data.
+control-plane API and its tokens.
+
+The dashboard is live data. The browser never holds a credential: `agents-site`
+exposes a read-only proxy at `/api/*` that is operator-gated before anything
+else (a public peer gets 404), only forwards the read endpoints in
+`PROXY_PATHS`, and attaches a token it reads from `CONTROL_TOKEN_FILE`. That
+caller holds a read-only scope, so a compromised dashboard pod can read but
+never spawn, kill or approve. Write actions are not reachable from the page.
 
 The pages in `site/` come from a design tool, with two local changes:
 `dashboard.html` reads `<meta name="agents-network">`, which the server

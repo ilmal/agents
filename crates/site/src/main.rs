@@ -146,6 +146,106 @@ fn with_network(html: &str, network: &str) -> String {
 struct AppState {
     pages: Arc<Pages>,
     nets: Arc<Networks>,
+    api: Arc<Option<Api>>,
+}
+
+/// Read-only bridge to the control plane. The dashboard never sees the
+/// operator token: this process holds it and re-issues requests. Only the
+/// read endpoints are proxied, and only to operators.
+#[derive(Clone)]
+struct Api {
+    base: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+/// Paths the dashboard may read. Anything else is refused here, so a
+/// mistake in the page cannot reach a write endpoint.
+const PROXY_PATHS: &[&str] = &[
+    "/v1/templates",
+    "/v1/agents",
+    "/v1/approvals",
+    "/v1/audit",
+    "/v1/audit/verify",
+];
+
+impl Api {
+    fn from_env() -> std::io::Result<Option<Self>> {
+        let Ok(base) = std::env::var("CONTROL_URL") else {
+            return Ok(None);
+        };
+        let token = match std::env::var("CONTROL_TOKEN_FILE") {
+            Ok(p) => std::fs::read_to_string(p)?.trim().to_owned(),
+            Err(_) => std::env::var("CONTROL_TOKEN").map_err(|_| {
+                std::io::Error::other(
+                    "CONTROL_URL set but neither CONTROL_TOKEN_FILE nor CONTROL_TOKEN",
+                )
+            })?,
+        };
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(std::io::Error::other)?;
+        Ok(Some(Self { base, token, http }))
+    }
+}
+
+async fn proxy(
+    State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    if !s.nets.is_operator(peer.ip(), &headers) {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "private, no-store")],
+            "not found",
+        )
+            .into_response();
+    }
+    let Some(api) = s.api.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "control plane not configured",
+        )
+            .into_response();
+    };
+    let Some(path) = uri.path().strip_prefix("/api") else {
+        return (StatusCode::NOT_FOUND, "endpoint not proxied").into_response();
+    };
+    let allowed = PROXY_PATHS.contains(&path)
+        || path
+            .rsplit_once('/')
+            .is_some_and(|(head, _)| PROXY_PATHS.contains(&head));
+    if !allowed {
+        return (StatusCode::NOT_FOUND, "endpoint not proxied").into_response();
+    }
+    let url = match uri.query() {
+        Some(q) => format!("{}{path}?{q}", api.base),
+        None => format!("{}{path}", api.base),
+    };
+    match api.http.get(url).bearer_auth(&api.token).send().await {
+        Ok(r) => {
+            let status = r.status();
+            let body = r.text().await.unwrap_or_default();
+            (
+                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CACHE_CONTROL, "private, no-store"),
+                ],
+                body,
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            [(header::CONTENT_TYPE, "application/json")],
+            format!(r#"{{"error":"control plane unreachable: {e}"}}"#),
+        )
+            .into_response(),
+    }
 }
 
 async fn home(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
@@ -163,8 +263,10 @@ async fn not_found(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<Soc
     (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "private, no-store")], Html(side.not_found.clone())).into_response()
 }
 
-fn app(pages: Pages, nets: Networks) -> Router {
-    let h = |name: header::HeaderName, v: &'static str| SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(v));
+fn app(pages: Pages, nets: Networks, api: Option<Api>) -> Router {
+    let h = |name: header::HeaderName, v: &'static str| {
+        SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(v))
+    };
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/", get(home))
@@ -172,8 +274,13 @@ fn app(pages: Pages, nets: Networks) -> Router {
         .route("/dashboard", get(home))
         .route("/dashboard.html", get(home))
         .route("/error.html", get(error_page))
+        .route("/api/{*rest}", get(proxy))
         .fallback(not_found)
-        .with_state(AppState { pages: Arc::new(pages), nets: Arc::new(nets) })
+        .with_state(AppState {
+            pages: Arc::new(pages),
+            nets: Arc::new(nets),
+            api: Arc::new(api),
+        })
         .layer(h(header::CONTENT_SECURITY_POLICY, CSP))
         .layer(h(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .layer(h(header::REFERRER_POLICY, "no-referrer"))
@@ -188,12 +295,20 @@ async fn main() -> std::io::Result<()> {
     let nets = Networks::from_env().map_err(std::io::Error::other)?;
     let pages = Pages::load(&dir)?;
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    println!("serving {dir} on {bind}; {} operator network(s), {} trusted proxy range(s)", nets.operators.len(), nets.proxies.len());
-    axum::serve(listener, app(pages, nets).into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+    println!(
+        "serving {dir} on {bind}; {} operator network(s), {} trusted proxy range(s)",
+        nets.operators.len(),
+        nets.proxies.len()
+    );
+    let api = Api::from_env()?;
+    axum::serve(
+        listener,
+        app(pages, nets, api).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -218,9 +333,34 @@ mod tests {
         Networks { operators: parse_cidrs("198.51.100.0/24").unwrap(), proxies: parse_cidrs("192.0.2.1/32").unwrap() }
     }
 
-    async fn get_from(nets: Networks, peer: &str, path: &str, xff: Option<&str>) -> (StatusCode, String) {
+    /// An API bridge pointing at a dead port: the proxy must refuse or fail
+    /// before it ever matters which. Used to prove the operator gate.
+    fn dead_api() -> Api {
+        Api {
+            base: "http://127.0.0.1:1".into(),
+            token: "test".into(),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    async fn get_from(
+        nets: Networks,
+        peer: &str,
+        path: &str,
+        xff: Option<&str>,
+    ) -> (StatusCode, String) {
+        get_with(nets, None, peer, path, xff).await
+    }
+
+    async fn get_with(
+        nets: Networks,
+        api: Option<Api>,
+        peer: &str,
+        path: &str,
+        xff: Option<&str>,
+    ) -> (StatusCode, String) {
         let peer: SocketAddr = format!("{peer}:4000").parse().unwrap();
-        let app = app(pages(), nets).layer(MockConnectInfo(peer));
+        let app = app(pages(), nets, api).layer(MockConnectInfo(peer));
         let mut rq = Request::get(path);
         if let Some(x) = xff {
             rq = rq.header("x-forwarded-for", x);
@@ -328,5 +468,60 @@ mod tests {
     fn mapped_v6_matches_v4_ranges() {
         let ip: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
         assert!(contains(&nets().operators, ip));
+    }
+
+    #[tokio::test]
+    async fn api_is_404_for_the_public_side() {
+        // The site is internet-facing. A public viewer must never reach the
+        // control plane, with or without a proxy-written header.
+        let (s, _) = get_with(
+            nets(),
+            Some(dead_api()),
+            "203.0.113.9",
+            "/api/v1/audit",
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _) = get_with(
+            nets(),
+            Some(dead_api()),
+            "192.0.2.1",
+            "/api/v1/audit",
+            Some("203.0.113.9"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn api_proxies_only_the_read_allowlist() {
+        // Operator, but an endpoint outside the allowlist: refused before any
+        // request is made (the dead upstream proves no call happened).
+        let (s, b) = get_with(
+            nets(),
+            Some(dead_api()),
+            "198.51.100.7",
+            "/api/v1/agents/x/kill",
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert!(b.contains("not proxied"));
+        let (s, _) = get_with(
+            nets(),
+            Some(dead_api()),
+            "198.51.100.7",
+            "/api/v1/spawn",
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn api_without_a_configured_control_plane_says_so() {
+        let (s, _) = get_with(nets(), None, "198.51.100.7", "/api/v1/agents", None).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     }
 }
