@@ -1,4 +1,3 @@
-<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -99,6 +98,15 @@ footer a{color:var(--ink2)}
 .gh{display:none}.tabsw{margin-left:auto}
 .dash{grid-template-columns:minmax(0,1fr)}.dash em{justify-self:start}
 }
+</style>
+<style>
+/* local: large screens. The side padding grows with the viewport, so keep the
+   text measure fixed by adding it to max-width; then scale the page up on big displays. */
+.col{max-width:calc(640px + 2*max(5vw,16px))}
+.wide{max-width:calc(1120px + 2*max(4vw,16px))}
+@media(min-width:1800px){html{zoom:1.15}}
+@media(min-width:2200px){html{zoom:1.3}}
+@media(min-width:2800px){html{zoom:1.5}}
 </style>
 </head>
 <body>

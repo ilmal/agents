@@ -46,16 +46,17 @@ API work and are tested. The tool gateway is next. Not ready for use.
 |---|---|
 | `crates/core` | Domain types, L1 policy, L1+L2 combination, pod renderer, audit chain. Pure; no I/O. |
 | `crates/control` | Control-plane API (axum), orchestrator, guard client, Kubernetes spawner, Postgres store. |
-| `crates/site` | Serves the write-up and the dashboard entry in `site/`. |
+| `crates/site` | Serves the write-up or the dashboard in `site/`, by network. |
 | `examples/` | Example templates and config on made-up workloads. They are tested to load. |
 | `deploy/roles.sql` | The INSERT-only audit role. |
 
 ## Site and dashboard
 
-`agents-site` serves the write-up at `/` to everyone. `/dashboard` depends on
-where the request comes from: clients inside an operator network get the
-dashboard, everyone else gets the sign-in page. The networks are deployment
-config, so nothing about a particular network lives in this repo:
+`agents-site` serves one of two pages, chosen by where the request comes
+from: clients inside an operator network get the dashboard, everyone else
+gets the write-up, at every path. There is no switch between them, and links
+to the other side are hidden. The networks are deployment config, so nothing
+about a particular network lives in this repo:
 
 | Env | |
 |---|---|
@@ -68,9 +69,10 @@ that overwrites `X-Forwarded-For`. The page choice is UX only; real data sits
 behind the control-plane API and its tokens. The dashboard currently shows
 mock data.
 
-The pages in `site/` come from a design tool. `dashboard.html` carries one
-local change: its sign-in reads `<meta name="agents-network">`, which the
-server injects. `agents-site` refuses to start if a design sync drops it.
+The pages in `site/` come from a design tool, with two local changes:
+`dashboard.html` reads `<meta name="agents-network">`, which the server
+injects (`agents-site` refuses to start without it), and each page has a
+small large-screen style block marked `local: large screens`.
 
 ## API
 

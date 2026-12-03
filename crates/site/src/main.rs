@@ -1,9 +1,10 @@
-//! `agents-site`: serves the landing page, the write-up and the dashboard
-//! entry from `SITE_DIR` (default `site/`) on `BIND` (default
-//! `0.0.0.0:8080`), with strict security headers. No cookies, no state.
+//! `agents-site`: serves the write-up and the dashboard from `SITE_DIR`
+//! (default `site/`) on `BIND` (default `0.0.0.0:8080`), with strict
+//! security headers. No cookies, no state.
 //!
-//! `/dashboard` depends on where the request comes from. A client inside an
-//! operator network gets the dashboard; everyone else gets the sign-in page.
+//! Which one a visitor sees depends only on where the request comes from.
+//! A client inside an operator network gets the dashboard at every page
+//! path; everyone else gets the write-up. There is no switch between them.
 //! The networks are deployment config, never in this repo:
 //!
 //! - `OPERATOR_NETWORKS`: comma-separated CIDRs treated as operators
@@ -12,7 +13,7 @@
 //!   `X-Forwarded-For` is believed. Only the rightmost entry is used, the
 //!   one the proxy itself wrote. Empty or unset: the header is ignored.
 //!
-//! Defaults trust nobody, so a fresh deploy shows everyone the sign-in page.
+//! Defaults trust nobody, so a fresh deploy shows everyone the write-up.
 //! This decides which page to show; it is not the access control for real
 //! data, which lives behind the control-plane API.
 
@@ -82,12 +83,16 @@ fn cidrs(var: &str) -> Result<Vec<IpNet>, String> {
     parse_cidrs(&std::env::var(var).unwrap_or_default()).map_err(|e| format!("{var}: {e}"))
 }
 
+/// What one side of the split sees.
+struct Side {
+    home: String,
+    not_found: String,
+}
+
 /// Pages, read once at startup.
 struct Pages {
-    index: String,
-    dashboard_operator: String,
-    dashboard_public: String,
-    not_found: String,
+    operator: Side,
+    public: Side,
     error: String,
 }
 
@@ -96,13 +101,17 @@ impl Pages {
         let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}"));
         let dashboard = read("dashboard.html")?;
         check_dashboard(&dashboard).map_err(std::io::Error::other)?;
+        let index = read("index.html")?;
+        let not_found = read("404.html")?;
         Ok(Self {
-            index: read("index.html")?,
-            dashboard_operator: with_network(&dashboard, "operator"),
-            dashboard_public: with_network(&dashboard, "public"),
-            not_found: read("404.html")?,
+            operator: Side { home: with_network(&dashboard, "operator"), not_found: with_network(&not_found, "operator") },
+            public: Side { home: with_network(&index, "public"), not_found: with_network(&not_found, "public") },
             error: read("error.html")?,
         })
+    }
+
+    fn side(&self, operator: bool) -> &Side {
+        if operator { &self.operator } else { &self.public }
     }
 }
 
@@ -120,10 +129,17 @@ fn check_dashboard(html: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Tell the page which side it is on. The dashboard's script reads this.
+/// Links that would cross to the other side, hidden per side. The pages
+/// keep their design-tool markup; the server decides what is reachable.
+const HIDE_OPERATOR: &str = r#"a[href^="index.html"]:not(.brand),.pg,#out"#;
+const HIDE_PUBLIC: &str = r#"a[href^="dashboard.html"],.tabsw,.dash"#;
+
+/// Tell the page which side it is on (the dashboard's script reads the
+/// meta) and hide links to the other side.
 fn with_network(html: &str, network: &str) -> String {
-    let meta = format!("<head>\n<meta name=\"agents-network\" content=\"{network}\">");
-    html.replacen("<head>", &meta, 1)
+    let hide = if network == "operator" { HIDE_OPERATOR } else { HIDE_PUBLIC };
+    let head = format!("<head>\n<meta name=\"agents-network\" content=\"{network}\">\n<style>{hide}{{display:none!important}}</style>");
+    html.replacen("<head>", &head, 1)
 }
 
 #[derive(Clone)]
@@ -132,32 +148,29 @@ struct AppState {
     nets: Arc<Networks>,
 }
 
-async fn index(State(s): State<AppState>) -> Html<String> {
-    Html(s.pages.index.clone())
-}
-
-async fn dashboard(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
-    let page = if s.nets.is_operator(peer.ip(), &headers) { &s.pages.dashboard_operator } else { &s.pages.dashboard_public };
+async fn home(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    let side = s.pages.side(s.nets.is_operator(peer.ip(), &headers));
     // Never cache: the same URL answers differently per network.
-    ([(header::CACHE_CONTROL, "private, no-store")], Html(page.clone())).into_response()
+    ([(header::CACHE_CONTROL, "private, no-store")], Html(side.home.clone())).into_response()
 }
 
 async fn error_page(State(s): State<AppState>) -> Html<String> {
     Html(s.pages.error.clone())
 }
 
-async fn not_found(State(s): State<AppState>) -> Response {
-    (StatusCode::NOT_FOUND, Html(s.pages.not_found.clone())).into_response()
+async fn not_found(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    let side = s.pages.side(s.nets.is_operator(peer.ip(), &headers));
+    (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "private, no-store")], Html(side.not_found.clone())).into_response()
 }
 
 fn app(pages: Pages, nets: Networks) -> Router {
     let h = |name: header::HeaderName, v: &'static str| SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(v));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/", get(index))
-        .route("/index.html", get(index))
-        .route("/dashboard", get(dashboard))
-        .route("/dashboard.html", get(dashboard))
+        .route("/", get(home))
+        .route("/index.html", get(home))
+        .route("/dashboard", get(home))
+        .route("/dashboard.html", get(home))
         .route("/error.html", get(error_page))
         .fallback(not_found)
         .with_state(AppState { pages: Arc::new(pages), nets: Arc::new(nets) })
@@ -194,14 +207,11 @@ mod tests {
     use tower::ServiceExt;
 
     fn pages() -> Pages {
-        let d = "<html><head><title>d</title></head><body>dash</body></html>";
-        Pages {
-            index: "landing".into(),
-            dashboard_operator: with_network(d, "operator"),
-            dashboard_public: with_network(d, "public"),
-            not_found: "nope".into(),
-            error: "err".into(),
-        }
+        let side = |n: &str, home: &str| Side {
+            home: with_network(&format!("<html><head></head><body>{home}</body></html>"), n),
+            not_found: with_network("<html><head></head><body>nope</body></html>", n),
+        };
+        Pages { operator: side("operator", "dash"), public: side("public", "landing"), error: "err".into() }
     }
 
     fn nets() -> Networks {
@@ -239,9 +249,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn everyone_else_gets_sign_in() {
-        let (_, b) = get_from(nets(), "203.0.113.9", "/dashboard.html", None).await;
-        assert_eq!(net_of(&b), "public");
+    async fn each_side_sees_only_its_page_at_every_path() {
+        for path in ["/", "/index.html", "/dashboard", "/dashboard.html"] {
+            let (s, b) = get_from(nets(), "203.0.113.9", path, None).await;
+            assert_eq!(s, StatusCode::OK);
+            assert!(b.contains("landing") && !b.contains("dash<"), "{path}: {b}");
+            let (_, b) = get_from(nets(), "198.51.100.7", path, None).await;
+            assert!(b.contains("dash<") && !b.contains("landing"), "{path}: {b}");
+        }
+    }
+
+    #[tokio::test]
+    async fn links_to_the_other_side_are_hidden() {
+        let (_, b) = get_from(nets(), "203.0.113.9", "/", None).await;
+        assert!(b.contains(HIDE_PUBLIC));
+        let (_, b) = get_from(nets(), "198.51.100.7", "/", None).await;
+        assert!(b.contains(HIDE_OPERATOR));
+        let (_, b) = get_from(nets(), "203.0.113.9", "/nope", None).await;
+        assert!(b.contains(HIDE_PUBLIC));
     }
 
     #[tokio::test]
@@ -276,10 +301,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn landing_is_public_and_unknown_paths_404() {
-        assert_eq!(get_from(nets(), "203.0.113.9", "/", None).await, (StatusCode::OK, "landing".into()));
+    async fn unknown_paths_404() {
         let (s, b) = get_from(nets(), "203.0.113.9", "/../../etc/passwd", None).await;
-        assert_eq!((s, b.as_str()), (StatusCode::NOT_FOUND, "nope"));
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert!(b.contains("nope"));
         let (s, _) = get_from(nets(), "198.51.100.7", "/site/dashboard.html", None).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
     }
