@@ -279,12 +279,59 @@ function normRun(a){
  return {id:a.id,agent:a.template_id,by:a.caller,status:a.status,age:ageOf(a.created_at),
   cost:u.llm_tokens||0,calls:(u.llm_calls||0)+(u.tool_calls||0),deny:u.tool_denies||0,
   tokens:u.llm_tokens||0,llmCalls:u.llm_calls||0,toolCalls:u.tool_calls||0,
-  stalled:!!a.stalled,finished:a.finished_at||null,
+  stalled:!!a.stalled,finished:a.finished_at||null,interactive:!!a.interactive,result:a.result==null?null:a.result,
   ttl:'',task:(a.request&&a.request.task_payload&&a.request.task_payload.message)||(a.request&&a.request.task_payload?(JSON.stringify(a.request.task_payload).slice(0,120)):''),raw:a}}
 function normApproval(a){return {id:String(a.id),run:a.agent_id,agent:a.agent_id,tool:a.tool||a.kind,tier:normTier(a.level),wait:ageOf(a.created_at),args:a.args||{},why:a.reason||'',state:a.decision||''}}
 function normAudit(e){return [e.at,e.source,e.agent||'—',e.event,typeof e.detail==='string'?e.detail:JSON.stringify(e.detail||{}),String(e.hash||'').slice(0,6)+'…'+String(e.hash||'').slice(-2)]}
 function ageOf(iso){if(!iso)return '—';const t=Date.parse(iso);if(isNaN(t))return '—';const d=Math.max(0,(Date.now()-t)/1000);if(d<60)return Math.floor(d)+'s';if(d<3600)return Math.floor(d/60)+'m';if(d<86400)return Math.floor(d/3600)+'h';return Math.floor(d/86400)+'d'}
 
+async function loadTranscript(id, reset){
+ if(reset||MSGS_FOR!==id){MSGS=[];NEXT_SEQ=null;MSGS_FOR=id;}
+ try{const det=await api('/v1/agents/'+encodeURIComponent(id));
+   DETAIL={id,result:det.result==null?null:det.result,interactive:!!det.interactive,audit:det.audit||[]};
+   const run=RUNS.find(x=>x.id===id);if(run){run.result=DETAIL.result;run.interactive=DETAIL.interactive;}
+ }catch(e){DETAIL={id,result:null,interactive:false,audit:[],err:e.message};}
+ const after=NEXT_SEQ==null?0:NEXT_SEQ;
+ try{
+  const d=await api(`/v1/agents/${encodeURIComponent(id)}/messages?after=${after}&limit=200`);
+  const got=Array.isArray(d.messages)?d.messages:[];
+  if(reset)MSGS=[];
+  if(got.length)MSGS=MSGS.concat(got);
+  NEXT_SEQ=(d.next==null)?(got.length?got[got.length-1].seq:after):d.next;
+  TAIL_ERR='';
+ }catch(e){
+  // The transcript store is not live yet. The audit trail is real and always
+  // present on the detail endpoint, so show that instead of an empty panel.
+  const rows=(DETAIL&&DETAIL.id===id&&Array.isArray(DETAIL.audit))?DETAIL.audit:[];
+  MSGS=rows.map(r=>({seq:r.seq,at:r.at,role:r.source||'control',kind:r.event,content:r.detail}));
+  NEXT_SEQ=null;
+  TAIL_ERR=rows.length?'Full transcript not available yet; showing the audit trail for this run.':'';
+ }
+}
+async function stopTail(){if(TAIL){clearInterval(TAIL);TAIL=null}}
+async function startTail(){
+ await stopTail();
+ if(!MSGS_FOR)return;
+ TAIL=setInterval(async()=>{
+  const id=sel;
+  if(!id||location.hash!=='#runs')return;
+  await loadTranscript(id,false);render();
+ },2000);
+}
+async function say(id,text){
+ const r=await fetch('/api/v1/agents/'+encodeURIComponent(id)+'/messages',{method:'POST',headers:{'content-type':'application/json',accept:'application/json'},body:JSON.stringify({content:text})});
+ if(!r.ok)throw new Error(r.status+' '+await r.text().catch(()=>''));
+}
+async function askEnd(id){
+ const r=await fetch('/api/v1/agents/'+encodeURIComponent(id)+'/end',{method:'POST',headers:{accept:'application/json'}});
+ if(!r.ok)throw new Error(r.status+' '+await r.text().catch(()=>''));
+}
+async function spawn(template_id,payload){
+ const r=await fetch('/api/v1/spawn',{method:'POST',headers:{'content-type':'application/json',accept:'application/json'},body:JSON.stringify({template_id,task_payload:payload})});
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok||d.result!=='spawned')throw new Error(d.reason||d.error||('HTTP '+r.status));
+ return d;
+}
 async function kill(id){const r=await fetch('/api/v1/agents/'+encodeURIComponent(id)+'/kill',{method:'POST',headers:{accept:'application/json'}});if(!r.ok)throw new Error(r.status+' '+await r.text().catch(()=>''))}
 async function load(){
  try{
@@ -315,10 +362,13 @@ function bucketHours(rows){
 }
 
 const T=(t,kind,title,detail,extra)=>({t,kind,title,detail,...extra});
-const TRACES={};
-const genericTrace=r=>[T('—','ok','Start',`by ${r.by}`),T('—','ok','Audit trail',`${r.id} · every decision below is a hash-chained audit row`)];
 const pending=()=>APPROVALS.filter(a=>!a.state).length;
-let sel=null,step=99,sort={},runF='all',agF='all',agQ='',runQ='',mcpF='all',timer=null;
+let sel=null,sort={},runF='all',agF='all',agQ='',runQ='',mcpF='all',timer=null;
+/* transcript of the selected run, and the seq we have up to */
+let MSGS=[],MSGS_FOR=null,NEXT_SEQ=null,TAIL=null,TAIL_ERR='';
+/* result + interactive come from the detail endpoint, which the list omits. */
+let DETAIL={};
+const ROLE_LABEL={system:'system',user:'agent',assistant:'model',tool:'tool',operator:'you'};
 const th=(key,k,label,num)=>{const s=sort[key];return `<th data-s="${k}" data-t="${key}" class="${num?'num ':''}${s&&s.k===k?(s.d>0?'asc':'desc'):''}">${label}</th>`};
 function sortRows(rows,key){const s=sort[key];if(!s)return rows;return [...rows].sort((a,b)=>{const x=a[s.k],y=b[s.k];return (typeof x==='number'?x-y:String(x).localeCompare(String(y)))*s.d})}
 function nav(v){$('#vnav').innerHTML=VIEWS.map(([k,l])=>`<a class="tab ${k===v?'on':''}" href="#${k}" ${k===v?'aria-current="page"':''}><svg viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg>${l}${k==='approvals'&&pending()?`<span class="n">${pending()}</span>`:''}</a>`).join('')}
@@ -358,7 +408,7 @@ function agents(){
   <dt>Next</dt><dd>${a.state==='paused'?'<span class="dim">paused</span>':`<span>${esc(a.next)}</span><span class="dim">${esc(a.nin)}</span>`}</dd>
   <dt>Last 8</dt><dd><span class="hist" aria-label="Results of the last 8 runs">${[...a.hist].map(h=>`<i class="${h==='o'?'':h}"></i>`).join('')}</span></dd></dl>
   <div class="tg tags">${a.tools.map(toolTag).join('')}</div>
-  <div class="ft"><span class="m">${esc(a.id)} v${a.v} · ${esc(a.runtime)}</span><button class="b sm ghost" data-pause="${esc(a.id)}">${a.state==='paused'?'Resume':'Pause'}</button><button class="b sm pri" data-run="${esc(a.id)}">Run now</button></div>
+  <div class="ft"><span class="m">${esc(a.id)} v${a.v} · ${esc(a.runtime)}</span><button class="b sm pri" data-run="${esc(a.id)}">Run now</button></div>
  </div>`).join('')||'<p class="dim">No agents match.</p>'}</div>
  <p class="dim" style="font-size:12px;margin-top:14px">Starting a high or critical agent asks for a 2FA code. A critical agent starts parked: its critical calls wait for a second person.</p>`}
 
@@ -366,8 +416,11 @@ function runs(){
  const q=runQ.toLowerCase();
  let rows=RUNS.map(r=>({...r,tier:ag(r.agent).tier})).filter(r=>runF==='all'||(runF==='ended'?['done','killed','failed'].includes(r.status):r.status===runF)).filter(r=>!q||JSON.stringify(r).toLowerCase().includes(q));
  rows=sortRows(rows,'rn');
- const r=RUNS.find(x=>x.id===sel)||RUNS[0],a=ag(r.agent),tr=TRACES[r.id]||genericTrace(r),n=tr.length,cur=Math.min(step,n),live=['running','parked'].includes(r.status);
- return `<h1>Runs</h1><p class="sub">Every session the control plane started, live and recent. Select one to replay it from start to result.</p>
+ const r=RUNS.find(x=>x.id===sel)||RUNS[0];
+ if(!r) return `<h1>Runs</h1><p class="sub">No agent has run yet.</p>`;
+ const a=ag(r.agent),live=['running','parked'].includes(r.status);
+ const msgs=MSGS_FOR===r.id?MSGS:[];
+ return `<h1>Runs</h1><p class="sub">Every session the control plane started. Select one to read its full transcript and, if it is still running, talk to it.</p>
  <div class="split"><div>
  <div class="bar"><span class="seg">${[['all','All'],['running','Running'],['parked','Parked'],['ended','Ended']].map(([k,l])=>`<button data-runf="${k}" class="${runF===k?'on':''}">${l}</button>`).join('')}</span><input type="search" id="runq" placeholder="Filter id, agent, caller, task" value="${esc(runQ)}" aria-label="Filter runs"></div>
  <div class="pn tw"><table class="stack"><thead><tr><th></th>${th('rn','id','Run')}${th('rn','agent','Agent')}${th('rn','by','Started by')}${th('rn','status','Status')}${th('rn','age','Age')}${th('rn','calls','Calls',1)}${th('rn','deny','Denies',1)}${th('rn','cost','Tokens',1)}</tr></thead><tbody>
@@ -375,16 +428,50 @@ function runs(){
  </tbody></table></div></div>
  <aside class="pn insp" aria-label="Run detail"><div class="ph">Run ${esc(r.id)}<span class="r">${pill('s-'+r.status,r.status)}</span></div><div class="pb">
   <div style="color:var(--hi);margin-bottom:10px">${esc(r.task)}</div>
-  <dl class="kv"><dt>Agent</dt><dd>${esc(a.id)} v${a.v} · ${esc(a.tier)}</dd><dt>Started by</dt><dd>${esc(r.by)}</dd><dt>Runtime</dt><dd>${esc(a.runtime)} · PSA restricted</dd><dt>Usage</dt><dd>${r.tokens.toLocaleString()} tokens · ${r.llmCalls} LLM · ${r.toolCalls} tool calls${r.deny?` · <span style="color:#ff8a8a">${r.deny} denied</span>`:''}</dd><dt>Finished</dt><dd>${r.finished?esc(r.finished):'<span class="dim">not yet</span>'}${r.stalled?' <span style="color:#cca700">· stalled</span>':''}</dd><dt>Tools</dt><dd><span class="tags">${a.tools.map(toolTag).join('')}</span></dd></dl>
-  ${live?`<div style="margin-top:10px"><button class="b red sm" data-kill="${esc(r.id)}">Kill and revoke</button></div>`:''}
-  <div class="ph" style="margin:14px -14px 12px;border-top:1px solid var(--ln)">Trace</div>
-  <div class="play"><button class="b sm" id="pPrev" aria-label="Previous step">◀</button><button class="b sm" id="pPlay">${timer?'Pause':'Play'}</button><button class="b sm" id="pNext" aria-label="Next step">▶</button><input type="range" id="pR" min="1" max="${n}" value="${cur}" aria-label="Trace step"><span class="m dim">${cur}/${n}</span></div>
-  <ol class="trace">${tr.map((e,i)=>{const cls=(i>=cur?'fut ':'')+(i===cur-1?'cur ':'')+(e.kind==='fut'?'':e.kind);return `<li class="${cls}"><span class="d0"></span><div class="h"><b>${esc(e.title)}</b><time>${esc(e.t)}</time></div>${e.detail?`<div class="dd">${esc(e.detail)}</div>`:''}${e.checks?`<ul class="checks">${e.checks.map(c=>`<li class="${c[1]?'':'f'}">${esc(c[0])}</li>`).join('')}</ul>`:''}${e.why?`<div class="why ${e.v==='deny'?'no':e.v==='allow'?'ok':''}"><span>L2:</span> ${esc(e.why)}</div>`:''}${e.json?`<pre class="j">${hlj(e.json)}</pre>`:''}</li>`}).join('')}</ol>
+  <dl class="kv"><dt>Agent</dt><dd>${esc(a.id)} v${a.v} · ${esc(a.tier)}</dd><dt>Started by</dt><dd>${esc(r.by)}</dd><dt>Runtime</dt><dd>${esc(a.runtime)} · PSA restricted</dd><dt>Usage</dt><dd>${r.tokens.toLocaleString()} tokens · ${r.llmCalls} LLM · ${r.toolCalls} tool calls${r.deny?` · <span style="color:#ff8a8a">${r.deny} denied</span>`:''}</dd><dt>Finished</dt><dd>${r.finished?esc(r.finished):'<span class="dim">not yet</span>'}${r.stalled?' <span style="color:#cca700">· stalled</span>':''}</dd></dl>
+  ${live?`<div style="margin-top:10px;display:flex;gap:8px"><button class="b red sm" data-kill="${esc(r.id)}">Kill and revoke</button>${r.interactive?`<button class="b sm" data-end="${esc(r.id)}">Ask to finish</button>`:''}</div>`:''}
+  <div class="ph" style="margin:14px -14px 12px;border-top:1px solid var(--ln)">${TAIL_ERR&&TAIL_ERR.includes('audit trail')?'Audit trail':'Transcript'}${TAIL?' <span class="m" style="color:var(--ok)">· live</span>':''}</div>
+  ${TAIL_ERR?`<div class="err">${esc(TAIL_ERR)}</div>`:''}
+  ${r.finished&&r.result!=null&&!msgs.some(m=>m.kind==='result')?`<div style="margin-bottom:10px"><b class="m">Result</b><pre class="j">${hlj(r.result)}</pre></div>`:''}
+  <ol class="trace">${chatRows(msgs).map(renderMsg).join('')||'<li class="dim">No transcript recorded for this run.</li>'}</ol>
+  ${live&&r.interactive?`<form id="sayF" style="margin-top:12px"><textarea id="say" rows="2" placeholder="Message this agent…" style="width:100%;font:inherit;padding:8px;border-radius:6px;border:1px solid var(--ln);background:var(--bg);color:var(--hi)"></textarea><div style="display:flex;justify-content:flex-end;margin-top:6px"><button class="b pri sm" type="submit">Send</button></div></form>`:''}
+  ${live&&!r.interactive?`<p class="dim" style="font-size:12px;margin-top:10px">This template is not interactive, so it takes no follow-up messages.</p>`:''}
  </div></aside></div>`}
 
+/* One transcript row. Content is data written by an agent or a model, so it
+   is always inserted as text, never parsed as HTML. */
+function renderMsg(m){
+ const who=ROLE_LABEL[m.role]||m.role;
+ const kind=m.kind||'';
+ // llm_out carries the raw upstream reply: show the model's text and fold
+ // the provider metadata away instead of dumping it on the reader.
+ let body;
+ const c=m.content;
+ // Unwrap the shapes the gateway stores so a reader sees the words, not the
+ // envelope: llm_out carries the raw upstream reply under .content; llm_in
+ // carries .content; answer/result carry .answer; operator carries .text.
+ if(c&&typeof c==='object'&&typeof c.content==='string'){ body=c.content; }
+ else if(c&&typeof c==='object'&&'answer' in c){ body=typeof c.answer==='string'?c.answer:JSON.stringify(c.answer); }
+ else if(c&&typeof c==='object'&&typeof c.text==='string'){ body=c.text; }
+ else if(typeof c==='string'){ body=c; }
+ else { body=JSON.stringify(c,null,2); }
+ const cls=kind==='tool_result'?'ok':kind==='tool_call'?'es':kind==='operator'?'ok':kind==='answer'?'ok':kind==='end'?'no':'';
+ const label=kind==='operator'?'you said':kind==='answer'?'answer':kind==='end'?'end':'';
+ return `<li class="${cls}"><div class="h"><b>${esc(label||who)}</b>${kind&&!label?`<span class="m dim">${esc(kind)}</span>`:''}<time>${esc((m.at||'').replace('T',' ').slice(0,19))}</time></div><pre class="j" style="white-space:pre-wrap">${esc(body)}</pre></li>`;
+}
+
+/* A chat read of the same transcript: drop the agent's re-sent history
+   (assistant-role llm_in rows echo the previous turn) and the system prompt. */
+function chatRows(msgs){
+ return msgs.filter(m=>{
+  if(m.kind==='llm_in'&&m.role==='assistant')return false;
+  if(m.kind==='llm_in'&&m.role==='system')return false;
+  return true;
+ });
+}
 function approvals(){return `<h1>Approvals</h1><p class="sub">Calls the L2 guard sent to a person, and every critical call. An unanswered item denies itself when the run's token expires.</p>
  <div class="note"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/></svg><span>Each approval asks for a fresh 2FA code, even inside a session. The server refuses an approval without one, so a stolen session cookie can't approve anything.</span></div>
- <div class="aq">${APPROVALS.map(a=>`<div class="pn aqi ${a.tier==='critical'?'crit':''} ${a.state?'done':''}"><div class="ph">${tierP(a.tier)}<span class="m" style="color:var(--hi);text-transform:none;letter-spacing:0;font-size:13px">${esc(a.tool)}</span><span class="r m dim">${a.state?esc(a.state):'waiting '+esc(a.wait)}</span></div><div class="pb"><div class="m dim">${esc(a.agent)}${a.run?' · '+esc(a.run):' · not started'}</div><pre class="j">${hlj(a.args)}</pre><div class="why ${a.tier==='critical'?'':''}"><span>Why it's here:</span> ${esc(a.why)}</div></div>${a.state?'':`<div class="ft"><button class="b grn" data-ap="${esc(a.id)}" data-v="approved">Approve once…</button><button class="b red" data-ap="${esc(a.id)}" data-v="denied">Deny</button>${a.run?`<button class="b" data-ap="${esc(a.id)}" data-v="denied, run killed">Deny and kill</button><a href="#runs" data-sel="${esc(a.run)}" style="margin-left:auto">Open trace</a>`:''}</div>`}</div>`).join('')}</div>`}
+ <div class="aq">${APPROVALS.map(a=>`<div class="pn aqi ${a.tier==='critical'?'crit':''} ${a.state?'done':''}"><div class="ph">${tierP(a.tier)}<span class="m" style="color:var(--hi);text-transform:none;letter-spacing:0;font-size:13px">${esc(a.tool)}</span><span class="r m dim">${a.state?esc(a.state):'waiting '+esc(a.wait)}</span></div><div class="pb"><div class="m dim">${esc(a.agent)}${a.run?' · '+esc(a.run):' · not started'}</div><pre class="j">${hlj(a.args)}</pre><div class="why ${a.tier==='critical'?'':''}"><span>Why it's here:</span> ${esc(a.why)}</div></div>${a.state?'':`<div class="ft"><span class="m dim">Approving grants access a gate refused, so it is not available here — run <code>agentsctl approve ${esc(a.id)}</code> as the operator.</span>${a.run?`<a href="#runs" data-sel="${esc(a.run)}" style="margin-left:auto">Open run</a>`:''}</div>`}</div>`).join('')}</div>`}
 
 function spark(h,c){const W=240,H=34,m=Math.max(...h,1);return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path d="M0 ${H} ${h.map((v,i)=>`L${i/(h.length-1)*W} ${H-2-v/m*(H-6)}`).join(' ')} L${W} ${H}Z" fill="${c}" opacity=".16"/><polyline points="${h.map((v,i)=>`${i/(h.length-1)*W},${H-2-v/m*(H-6)}`).join(' ')}" fill="none" stroke="${c}" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>`}
 function mcp(){return `<h1>MCP</h1><p class="sub">The second door. Callers are configured in the control plane; this view reads what the server records.</p>
@@ -413,28 +500,26 @@ const P=t=>`<p style="margin:0;font-size:13px;color:var(--ink2)">${t}</p>`;
 $('#killAll').onclick=()=>openDlg({title:'Stop every agent?',body:P('Kills every running or parked agent. Stopping never needs 2FA: it should be the fastest thing on this page.'),label:'Kill everything',ok:async()=>{const live=RUNS.filter(r=>['running','parked'].includes(r.status));for(const r of live){try{await kill(r.id)}catch(e){console.error('kill failed',r.id,e)}}await refresh()}});
 document.addEventListener('click',e=>{
  const t=e.target;
+ const en=t.closest('[data-end]');if(en){const id=en.dataset.end;openDlg({title:'Ask the agent to finish?',body:P('It posts its result and exits. You can still kill it instead.'),label:'Ask to finish',ok:async()=>{try{await askEnd(id)}catch(e){alert('Could not ask: '+e.message)}await refresh()}});return}
  const k=t.closest('[data-kill]');if(k){const r=RUNS.find(x=>x.id===k.dataset.kill);openDlg({title:'Kill '+r.id+'?',body:P('Pod deleted and token revoked.'),label:'Kill and revoke',ok:async()=>{try{await kill(r.id)}catch(e){alert('Kill failed: '+e.message)}await refresh()}});return}
- const s=t.closest('[data-sel]');if(s){sel=s.dataset.sel;step=99;if(location.hash==='#runs'){e.preventDefault();render()}return}
- const row=t.closest('tr[data-r]');if(row){sel=row.dataset.r;step=99;clearInterval(timer);timer=null;if(location.hash!=='#runs')location.hash='runs';else render();return}
+ const s=t.closest('[data-sel]');if(s){sel=s.dataset.sel;loadTranscript(sel,true).then(()=>{render();startTail()});if(location.hash==='#runs')e.preventDefault();return}
+ const row=t.closest('tr[data-r]');if(row){sel=row.dataset.r;if(location.hash!=='#runs')location.hash='runs';loadTranscript(sel,true).then(()=>{render();startTail()});return}
  const go=t.closest('[data-go]');if(go){location.hash=go.dataset.go;return}
  const h=t.closest('th[data-s]');if(h){const key=h.dataset.t,kk=h.dataset.s,c=sort[key];sort[key]={k:kk,d:c&&c.k===kk?-c.d:1};render();return}
  const rf=t.closest('[data-runf]');if(rf){runF=rf.dataset.runf;render();return}
  const af=t.closest('[data-agf]');if(af){agF=af.dataset.agf;render();return}
  const mf=t.closest('[data-mf]');if(mf){mcpF=mf.dataset.mf;render();return}
- const pa=t.closest('[data-pause]');if(pa){alert('Schedules are not built yet: agents run when spawned. Nothing to pause.');return}
- const rn=t.closest('[data-run]');if(rn){alert('Spawning from the browser is not exposed yet. Use agentsctl spawn, then refresh.');return} if(false){const a=ag(rn.dataset.run);const start=()=>{const id='a-'+Math.random().toString(16).slice(2,6);RUNS.unshift({id,agent:a.id,by:'user:operator',status:a.tier==='critical'?'parked':'running',age:'0s',cost:0,calls:0,deny:0,ttl:'15m',task:'Manual run of '+a.id});a.last=[id,'just now',a.tier==='critical'?'parked':'running'];audit('control',id,'spawn.allow',a.id+' v'+a.v+' · user:operator'+(['high','critical'].includes(a.tier)?' · 2FA':''));sel=id;step=99;runF='all';location.hash='runs'};
-  if(['high','critical'].includes(a.tier))openDlg({title:'Start '+a.id+' now?',body:P(`This is a <b style="color:${TC[a.tier]}">${a.tier}</b> agent, so starting it needs your code.${a.tier==='critical'?' It starts parked: its critical calls wait for a second person.':''}`),label:'Verify and start',cls:'pri',code:true,ok:start});else start();return}
- const ap=t.closest('[data-ap]');if(ap){alert('Approving from the browser is not exposed yet. Use agentsctl approve/deny, then refresh.');return} if(false){const a=APPROVALS.find(x=>x.id===ap.dataset.ap),v=ap.dataset.v;const done=()=>{a.state=v+' by operator';if(v.includes('killed')){const r=RUNS.find(x=>x.id===a.run);if(r){r.status='killed';r.ttl='revoked'}}if(v==='approved'){const r=RUNS.find(x=>x.id===a.run);if(r&&r.status==='parked')r.status='running'}audit('control',a.run||'—',v==='approved'?'approval.allow':'approval.deny',a.tool+' · operator'+(v==='approved'?' · 2FA':''));render()};
-  if(v==='approved')openDlg({title:'Approve '+a.tool+' once?',body:P(`For <span class="m">${esc(a.agent)}</span>${a.run?' · <span class="m">'+esc(a.run)+'</span>':''}. This lets one call through; the next one asks again.`)+`<pre class="j">${hlj(a.args)}</pre>`,label:'Verify and approve',cls:'grn',code:true,ok:done});else done();return}
- const rv=t.closest('[data-rev]');if(rv){alert('Token management is not built yet.');return} if(false){const m=MCP[+rv.dataset.rev];openDlg({title:'Revoke '+m.name+'?',body:P('The token stops working at once. Runs it started keep going until their own token expires; kill them from Runs if needed.'),label:'Revoke',ok:()=>{m.state='revoked';audit('control','—','token.revoke',m.name+' · operator');render()}});return}
+ const rn=t.closest('[data-run]');if(rn){const a=ag(rn.dataset.run);openDlg({title:'Run '+a.id+'?',body:`<label class="f">Task<textarea id="spT" rows="3" style="width:100%;font:inherit;padding:8px;border-radius:6px;border:1px solid var(--ln);background:var(--bg);color:var(--hi)"></textarea></label>`+P('Runs the same gates as any other spawn: deterministic checks, then the semantic guard. A critical template parks for a person.'),label:'Start',cls:'pri',ok:async()=>{const t=($('#spT').value||'').trim();if(!t){alert('Describe the task first.');return}try{const d=await spawn(a.id,{message:t});sel=d.agent_id;if(location.hash!=='#runs')location.hash='#runs';await refresh();await loadTranscript(sel,true);render();startTail()}catch(e){alert('Spawn failed: '+e.message)}}});return}
+ const rv=t.closest('[data-rev]');if(rv){alert('Tokens are configured in the control plane, not here. Rotation is not exposed yet.');return}
  if(false&&t.id==='newTok'){openDlg({title:'New integration token',body:`<label class="f">Name<input id="ntN" value="new-integration"></label><label class="f" style="margin-top:8px">Ceiling<select id="ntT" class="inp" style="width:100%;height:38px"><option>low</option><option>medium</option></select></label>`+P('<span style="display:block;margin-top:8px">New tokens start at low or medium. Raising one to high takes a second person.</span>'),label:'Verify and create',cls:'pri',code:true,ok:()=>{MCP.unshift({name:$('#ntN').value||'new',tok:'nw-…'+Math.random().toString(16).slice(2,5),ceil:$('#ntT').value,agents:['docs-summarizer'],rate:'10/h',last:'never',calls:0,deny:0,state:'active',h:Array(24).fill(0)});audit('control','—','token.create','operator · 2FA');render()}});return}
- if(t.id==='pPrev'){step=Math.max(1,Math.min(step,99)-1);render();return}
- if(t.id==='pNext'){step=Math.min(step+1,99);render();return}
- if(t.id==='pPlay'){if(timer){clearInterval(timer);timer=null;render();return}const n=(TRACES[sel]||genericTrace(RUNS.find(x=>x.id===sel))).length;step=1;timer=setInterval(()=>{if(step>=n){clearInterval(timer);timer=null;render();return}step++;render()},700);render();return}
  if(t.id==='out'){if(NET==='operator'){location.href='index.html';return}signOut('You signed out.')}
 });
-document.addEventListener('input',e=>{const id=e.target.id;if(id==='agq'){agQ=e.target.value;render(id)}if(id==='runq'){runQ=e.target.value;render(id)}if(id==='auq')render(id);if(id==='pR'){step=+e.target.value;render('pR')}if(id==='dlgCode'||id==='gc')e.target.value=e.target.value.replace(/\D/g,'').slice(0,6)});
-document.addEventListener('keydown',e=>{if(location.hash!=='#runs'||e.target.matches('input,textarea,select')||dlg.open)return;const i=RUNS.findIndex(r=>r.id===sel);if(e.key==='ArrowDown'&&i<RUNS.length-1){sel=RUNS[i+1].id;step=99;render();e.preventDefault()}if(e.key==='ArrowUp'&&i>0){sel=RUNS[i-1].id;step=99;render();e.preventDefault()}});
+document.addEventListener('submit',async e=>{
+ if(e.target.id==='sayF'){e.preventDefault();const box=$('#say');const t=(box.value||'').trim();if(!t)return;const id=sel;box.value='';
+  try{await say(id,t);await loadTranscript(id,false);render();startTail()}catch(err){TAIL_ERR='Send failed: '+err.message;render()}return}
+});
+document.addEventListener('input',e=>{const id=e.target.id;if(id==='agq'){agQ=e.target.value;render(id)}if(id==='runq'){runQ=e.target.value;render(id)}if(id==='auq')render(id);if(id==='dlgCode'||id==='gc')e.target.value=e.target.value.replace(/\D/g,'').slice(0,6)});
+document.addEventListener('keydown',e=>{if(location.hash!=='#runs'||e.target.matches('input,textarea,select')||dlg.open)return;const i=RUNS.findIndex(r=>r.id===sel);if(e.key==='ArrowDown'&&i<RUNS.length-1){sel=RUNS[i+1].id;loadTranscript(sel,true).then(()=>{render();startTail()});e.preventDefault()}if(e.key==='ArrowUp'&&i>0){sel=RUNS[i-1].id;loadTranscript(sel,true).then(()=>{render();startTail()});e.preventDefault()}});
 
 /* ---------- sign-in gate (mock of the server-side flow) ---------- */
 /* The server decides: operators get this page, everyone else gets the lander.

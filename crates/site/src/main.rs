@@ -169,6 +169,47 @@ const PROXY_PATHS: &[&str] = &[
     "/v1/audit/verify",
 ];
 
+/// POST targets the dashboard may reach. Listed exactly, never by prefix:
+/// a trailing path segment is only forwarded when it matches one of these
+/// shapes, so the page cannot invent a new write endpoint.
+const PROXY_POST: &[&str] = &[
+    "/v1/spawn",
+    "/v1/agents/{id}/kill",
+    "/v1/agents/{id}/messages",
+    "/v1/agents/{id}/end",
+];
+// Approvals are deliberately absent: approving grants access a gate already
+// refused, and that decision stays with the operator via agentsctl.
+
+/// Does `path` match a template where `{id}` stands for one path segment?
+fn matches_template(template: &str, path: &str) -> bool {
+    let t: Vec<&str> = template.split('/').collect();
+    let p: Vec<&str> = path.split('/').collect();
+    t.len() == p.len()
+        && t.iter().zip(p.iter()).all(|(a, b)| {
+            *a == "{id}" && !b.is_empty() && !b.contains('/') || a == b
+        })
+}
+
+/// GET targets shaped like a template (the transcript of one agent).
+const PROXY_GET: &[&str] = &["/v1/agents/{id}/messages"];
+
+/// Whether this method+path pair may be forwarded. Reads and writes are
+/// separate lists so a POST-only route can never be read, or vice versa.
+fn route_allowed(method: &axum::http::Method, path: &str) -> bool {
+    if method == axum::http::Method::GET {
+        return PROXY_PATHS.contains(&path)
+            || path
+                .rsplit_once('/')
+                .is_some_and(|(head, _)| PROXY_PATHS.contains(&head))
+            || PROXY_GET.iter().any(|t| matches_template(t, path));
+    }
+    if method == axum::http::Method::POST {
+        return PROXY_POST.iter().any(|t| matches_template(t, path));
+    }
+    false
+}
+
 impl Api {
     fn from_env() -> std::io::Result<Option<Self>> {
         let Ok(base) = std::env::var("CONTROL_URL") else {
@@ -193,8 +234,10 @@ impl Api {
 async fn proxy(
     State(s): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: axum::http::Method,
     headers: HeaderMap,
     uri: axum::http::Uri,
+    body: axum::body::Bytes,
 ) -> Response {
     if !s.nets.is_operator(peer.ip(), &headers) {
         return (
@@ -214,18 +257,23 @@ async fn proxy(
     let Some(path) = uri.path().strip_prefix("/api") else {
         return (StatusCode::NOT_FOUND, "endpoint not proxied").into_response();
     };
-    let allowed = PROXY_PATHS.contains(&path)
-        || path
-            .rsplit_once('/')
-            .is_some_and(|(head, _)| PROXY_PATHS.contains(&head));
-    if !allowed {
+    if !route_allowed(&method, path) {
         return (StatusCode::NOT_FOUND, "endpoint not proxied").into_response();
     }
     let url = match uri.query() {
         Some(q) => format!("{}{path}?{q}", api.base),
         None => format!("{}{path}", api.base),
     };
-    match api.http.get(url).bearer_auth(&api.token).send().await {
+    let mut req = if method == axum::http::Method::POST {
+        api.http
+            .post(url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec())
+    } else {
+        api.http.get(url)
+    };
+    req = req.bearer_auth(&api.token);
+    match req.send().await {
         Ok(r) => {
             let status = r.status();
             let body = r.text().await.unwrap_or_default();
@@ -274,7 +322,7 @@ fn app(pages: Pages, nets: Networks, api: Option<Api>) -> Router {
         .route("/dashboard", get(home))
         .route("/dashboard.html", get(home))
         .route("/error.html", get(error_page))
-        .route("/api/{*rest}", get(proxy))
+        .route("/api/{*rest}", get(proxy).post(proxy))
         .fallback(not_found)
         .with_state(AppState {
             pages: Arc::new(pages),
@@ -498,11 +546,13 @@ mod tests {
     async fn api_proxies_only_the_read_allowlist() {
         // Operator, but an endpoint outside the allowlist: refused before any
         // request is made (the dead upstream proves no call happened).
+        // A kill is a legitimate write now, so it reaches the (dead) upstream;
+        // a path that is not a route at all is refused before any call.
         let (s, b) = get_with(
             nets(),
             Some(dead_api()),
             "198.51.100.7",
-            "/api/v1/agents/x/kill",
+            "/api/v1/agents/x/exec",
             None,
         )
         .await;
@@ -519,6 +569,30 @@ mod tests {
         assert_eq!(s, StatusCode::NOT_FOUND);
     }
 
+
+    #[test]
+    fn write_routes_are_exact_shapes_not_prefixes() {
+        let get = axum::http::Method::GET;
+        let post = axum::http::Method::POST;
+        // Allowed writes.
+        assert!(route_allowed(&post, "/v1/spawn"));
+        assert!(route_allowed(&post, "/v1/agents/a-1234/kill"));
+        assert!(route_allowed(&post, "/v1/agents/a-1234/messages"));
+        assert!(route_allowed(&post, "/v1/agents/a-1234/end"));
+        // Approving is not the dashboard's to make.
+        assert!(!route_allowed(&post, "/v1/approvals/7"));
+        // Reads a transcript.
+        assert!(route_allowed(&get, "/v1/agents/a-1234/messages"));
+        // Invented or widened paths stay closed.
+        assert!(!route_allowed(&post, "/v1/agents/a-1234/exec"));
+        assert!(!route_allowed(&post, "/v1/agents/a-1234/messages/extra"));
+        assert!(!route_allowed(&post, "/v1/agents//kill"));
+        assert!(!route_allowed(&post, "/v1/spawn/anything"));
+        assert!(!route_allowed(&post, "/v1/templates"));
+        // No method escape.
+        assert!(!route_allowed(&axum::http::Method::PUT, "/v1/spawn"));
+        assert!(!route_allowed(&axum::http::Method::DELETE, "/v1/agents/a-1"));
+    }
     #[tokio::test]
     async fn api_without_a_configured_control_plane_says_so() {
         let (s, _) = get_with(nets(), None, "198.51.100.7", "/api/v1/agents", None).await;
