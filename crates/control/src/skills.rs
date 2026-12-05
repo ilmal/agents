@@ -92,18 +92,67 @@ mod tests {
     use super::Skills;
     use agents_core::model::Template;
 
+    /// A minimal template, inline so the test needs no file outside the repo.
+    const SKILLED: &str = "id: t\nversion: 1\ntier: low\npurpose: p\n\
+         image: img:1\nruntime: { kind: standard }\nskills: [demo-guide]\n";
+
+    fn template(yaml: &str) -> Template {
+        Template::from_yaml(yaml).unwrap()
+    }
+
     #[tokio::test]
-    async fn no_root_means_no_skills_for_a_template_that_wants_them() {
-        let s = Skills::new(None);
-        let t = Template::from_yaml(include_str!("../../../deploy/private/templates/demo-runner.yaml")).unwrap();
-        // demo-runner asks for no skills, so it loads an empty set.
-        assert_eq!(s.load(&t).await, Some(std::collections::BTreeMap::new()));
+    async fn a_template_without_skills_loads_an_empty_set() {
+        let t = template(
+            "id: t\nversion: 1\ntier: low\npurpose: p\nimage: img:1\nruntime: { kind: standard }\n",
+        );
+        assert_eq!(Skills::new(None).load(&t).await, Some(std::collections::BTreeMap::new()));
+    }
+
+    #[tokio::test]
+    async fn no_checkout_fails_a_template_that_asks_for_a_skill() {
+        // Fail closed: an agent must not start with a partial instruction set.
+        assert!(Skills::new(None).load(&template(SKILLED)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_skill_directory_is_read_with_its_references() {
+        let root = std::env::temp_dir().join(format!("agents-skills-{}", std::process::id()));
+        let dir = root.join("demo-guide");
+        std::fs::create_dir_all(dir.join("references")).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "# guide\nfollow me\n").unwrap();
+        std::fs::write(dir.join("references/deep.md"), "detail\n").unwrap();
+
+        let files = Skills::new(Some(root.clone())).load(&template(SKILLED)).await.unwrap();
+        let text = files.get("demo-guide").unwrap();
+        assert!(text.contains("follow me"));
+        assert!(text.contains("deep.md"), "reference names are surfaced: {text}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_flat_configmap_key_is_read_too() {
+        let root = std::env::temp_dir().join(format!("agents-skills-flat-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("demo-guide"), "flat skill text\n").unwrap();
+
+        let files = Skills::new(Some(root.clone())).load(&template(SKILLED)).await.unwrap();
+        assert_eq!(files.get("demo-guide").unwrap(), "flat skill text\n");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_missing_skill_fails_the_whole_load() {
+        let root = std::env::temp_dir().join(format!("agents-skills-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(Skills::new(Some(root.clone())).load(&template(SKILLED)).await.is_none());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[tokio::test]
     async fn a_skill_name_cannot_escape_the_checkout() {
-        assert!(super::read_skill(std::path::Path::new("/tmp"), "../etc").await.is_none());
-        assert!(super::read_skill(std::path::Path::new("/tmp"), "a/b").await.is_none());
-        assert!(super::read_skill(std::path::Path::new("/tmp"), "").await.is_none());
+        let root = std::path::Path::new("/tmp");
+        assert!(super::read_skill(root, "../etc").await.is_none());
+        assert!(super::read_skill(root, "a/b").await.is_none());
+        assert!(super::read_skill(root, "").await.is_none());
     }
 }
