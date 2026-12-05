@@ -42,6 +42,25 @@ impl Spawner {
 
     /// `RuntimeClass` names that exist. Empty in dry-run mode, so code
     /// execution is refused there as well.
+    /// The pod's phase, if the pod still exists.
+    ///
+    /// A pod that exits without posting a result leaves its agent `running`
+    /// forever, because nothing else notices. The reaper uses this to tell a
+    /// live agent from one whose pod is already gone.
+    pub async fn pod_phase(&self, object_name: &str) -> Result<Option<String>, SpawnError> {
+        match self {
+            Self::DryRun => Ok(None),
+            Self::Kube { client, namespace } => {
+                let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+                match pods.get(object_name).await {
+                    Ok(p) => Ok(p.status.and_then(|s| s.phase)),
+                    Err(kube::Error::Api(s)) if s.code == 404 => Ok(None),
+                    Err(e) => Err(e.into()),
+                }
+            }
+        }
+    }
+
     pub async fn runtime_classes(&self) -> Result<BTreeSet<String>, SpawnError> {
         match self {
             Self::DryRun => Ok(BTreeSet::new()),

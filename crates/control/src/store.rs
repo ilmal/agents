@@ -748,12 +748,26 @@ impl Store {
     /// in the cluster.
     pub async fn reapable(&self, after_secs: u32) -> Result<Vec<String>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id FROM agents WHERE status = 'done' AND reaped_at IS NULL
-               AND finished_at < now() - ($1::float8 * interval '1 second') ORDER BY finished_at LIMIT 100",
+            // Any agent whose pod has stopped is reclaimable: `done` never
+            // sets a kill switch, but `failed` and `killed` leave the pod and
+            // its skill ConfigMap behind forever if only `done` is swept.
+            "SELECT id FROM agents
+               WHERE status IN ('done', 'failed', 'killed') AND reaped_at IS NULL
+                 AND COALESCE(finished_at, updated_at) < now() - ($1::float8 * interval '1 second')
+               ORDER BY COALESCE(finished_at, updated_at) LIMIT 100",
         )
         .bind(f64::from(after_secs))
         .fetch_all(&self.pool)
         .await?;
+        rows.iter().map(|r| r.try_get("id").map_err(StoreError::from)).collect()
+    }
+
+    /// Agents still marked running, so the reaper can check whether their pod
+    /// has actually exited.
+    pub async fn running_ids(&self) -> Result<Vec<String>, StoreError> {
+        let rows = sqlx::query("SELECT id FROM agents WHERE status = 'running' AND reaped_at IS NULL LIMIT 200")
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter().map(|r| r.try_get("id").map_err(StoreError::from)).collect()
     }
 

@@ -20,3 +20,14 @@ GRANT SELECT, USAGE ON SEQUENCE tool_calls_id_seq TO agents_app;
 GRANT SELECT, INSERT, UPDATE ON llm_usage TO agents_app;
 GRANT SELECT, INSERT ON messages TO agents_app;
 GRANT SELECT, USAGE ON SEQUENCE messages_seq_seq TO agents_app;
+
+-- The offsite backup. It needs to read everything and write nothing, so it
+-- gets its own role rather than borrowing the app's write grants: a cron job
+-- that ships a dump to another host is the last place to hold UPDATE rights.
+CREATE ROLE agents_backup LOGIN;  -- set the password out of band
+GRANT USAGE ON SCHEMA public TO agents_backup;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO agents_backup;
+GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO agents_backup;
+-- Tables created later (a future migration) would otherwise be invisible.
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO agents_backup;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON SEQUENCES TO agents_backup;

@@ -335,13 +335,30 @@ impl Orchestrator {
     /// `after_secs` ago. The row, result and audit trail stay. Returns how many
     /// were reaped; a failed delete is audited and retried next sweep.
     pub async fn reap(&self, after_secs: u32) -> Result<usize, OrchestratorError> {
+        // An agent whose pod has exited but which never posted a result stays
+        // `running` forever: nothing else observes the pod. Mark those failed
+        // so they are swept below and stop looking alive on the dashboard.
+        for id in self.store.running_ids().await? {
+            if let Ok(agent) = AgentId::new(id.clone())
+                && let Ok(None) = self.spawner.pod_phase(&object_name(&agent)).await
+            {
+                // No pod at all. Give a just-started agent a moment before
+                // calling it failed: the pod may not exist yet.
+                if let Ok(Some(row)) = self.store.agent(&id).await
+                    && row.created_at < time::OffsetDateTime::now_utc() - time::Duration::minutes(2)
+                {
+                    self.store.transition(&id, &[Status::Running], Status::Failed).await?;
+                    self.store.audit("control", Some(&id), "agent.pod_vanished", json!({})).await?;
+                }
+            }
+        }
         let mut n = 0;
         for id in self.store.reapable(after_secs).await? {
             let Ok(agent) = AgentId::new(id.clone()) else { continue };
             match self.spawner.delete(&object_name(&agent)).await {
                 Ok(()) => {
                     self.store.mark_reaped(&id).await?;
-                    self.store.audit("control", Some(&id), "agent.reaped", json!({ "objects": ["Pod", "ServiceAccount", "NetworkPolicy"] })).await?;
+                    self.store.audit("control", Some(&id), "agent.reaped", json!({ "objects": ["Pod", "ServiceAccount", "NetworkPolicy", "ConfigMap"] })).await?;
                     n += 1;
                 }
                 Err(e) => {
