@@ -157,6 +157,7 @@ async fn world(with_guard: bool) -> Option<World> {
             ),
         ],
         reap_after_secs: 600,
+        skills_dir: None,
     };
     let orch = Arc::new(Orchestrator {
         store,
@@ -165,6 +166,7 @@ async fn world(with_guard: bool) -> Option<World> {
         spawner: Spawner::DryRun,
         guard: Guard::new(guard_cfg).unwrap(),
         cluster: ClusterCaps::default(),
+        skills: agents_control::skills::Skills::new(None),
     });
     Some(World { orch, cfg: Arc::new(cfg), judge, db_url })
 }

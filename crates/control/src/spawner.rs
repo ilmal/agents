@@ -72,6 +72,14 @@ impl Spawner {
                 let sa: Api<ServiceAccount> = Api::namespaced(client.clone(), namespace);
                 let pod: Api<Pod> = Api::namespaced(client.clone(), namespace);
                 np.create(&pp, &r.network_policy).await?;
+                if let Some(cm) = &r.skills {
+                    let cms: Api<k8s_openapi::api::core::v1::ConfigMap> =
+                        Api::namespaced(client.clone(), namespace);
+                    if let Err(e) = cms.create(&pp, cm).await {
+                        self.cleanup(r).await;
+                        return Err(e.into());
+                    }
+                }
                 if let Err(e) = sa.create(&pp, &r.service_account).await {
                     self.cleanup(r).await;
                     return Err(e.into());
@@ -101,6 +109,11 @@ impl Spawner {
                 ignore_missing(pod.delete(object_name, &dp).await.map(|_| ()))?;
                 ignore_missing(sa.delete(object_name, &dp).await.map(|_| ()))?;
                 ignore_missing(np.delete(object_name, &dp).await.map(|_| ()))?;
+                // The skill bundle carries the agent's name; a missing one is
+                // fine for templates that asked for no skills.
+                let cms: Api<k8s_openapi::api::core::v1::ConfigMap> =
+                    Api::namespaced(client.clone(), namespace);
+                ignore_missing(cms.delete(object_name, &dp).await.map(|_| ()))?;
                 Ok(())
             }
         }

@@ -27,6 +27,12 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
+/// True when a skills root is configured but not there: worth a warning, not a
+/// failure, because templates that need no skills still work.
+fn skills_root_missing(cfg: &Config) -> bool {
+    cfg.skills_dir.as_ref().is_some_and(|p| !p.exists())
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // `agents-control migrate OWNER_URL_FILE`: apply migrations as the
     // database owner, then exit. The server itself never migrates.
@@ -64,7 +70,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "starting"
     );
 
-    let orch = Arc::new(Orchestrator { store, templates, render: cfg.render.clone(), spawner, guard, cluster });
+    let skills = agents_control::skills::Skills::new(cfg.skills_dir.clone());
+    if skills_root_missing(&cfg) {
+        tracing::warn!("skills_dir is set but missing; any template that asks for a skill will fail to launch");
+    }
+    let orch = Arc::new(Orchestrator { store, templates, render: cfg.render.clone(), spawner, guard, cluster, skills });
     let bind = cfg.bind.clone();
     let (reaper, reap_after) = (orch.clone(), cfg.reap_after_secs);
     tokio::spawn(async move {

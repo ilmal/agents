@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, EmptyDirVolumeSource, EnvVar, LocalObjectReference,
+    Capabilities, ConfigMap, Container, EmptyDirVolumeSource, EnvVar, LocalObjectReference,
     PodSecurityContext, PodSpec, ProjectedVolumeSource, ResourceRequirements, SeccompProfile,
     SecurityContext, ServiceAccount, ServiceAccountTokenProjection, Volume, VolumeMount,
     VolumeProjection,
@@ -90,6 +90,10 @@ pub struct Rendered {
     pub network_policy: NetworkPolicy,
     /// The agent itself.
     pub pod: Pod,
+    /// The skill subset the template asked for, when it asked for any: built
+    /// by the control plane from a pinned commit and mounted read-only, so a
+    /// skill cannot change under a running agent.
+    pub skills: Option<ConfigMap>,
 }
 
 /// Why rendering refused.
@@ -120,6 +124,50 @@ pub fn object_name(agent: &AgentId) -> String {
 
 /// Render the objects for `agent` running `template` with `granted` capabilities.
 #[allow(clippy::too_many_lines)] // one declarative object tree; splitting hides the security settings
+/// Where the read-only skill bundle is mounted in the agent pod.
+pub const SKILL_DIR: &str = "/skills";
+
+/// Name of the per-agent skill `ConfigMap`.
+#[must_use]
+pub fn skills_name(agent: &AgentId) -> String {
+    object_name(agent)
+}
+
+/// The skill bundle for an agent: one key per skill, holding its text.
+///
+/// The control plane fills this from a pinned commit; the renderer only
+/// decides the shape, so a skill's contents never come from the pod.
+#[must_use]
+pub fn skill_bundle(agent: &AgentId, template: &Template, files: &BTreeMap<String, String>) -> Option<ConfigMap> {
+    if template.skills.is_empty() {
+        return None;
+    }
+    let data: BTreeMap<String, String> = template
+        .skills
+        .iter()
+        .filter_map(|s| {
+            let key = s.to_string();
+            files.get(&key).map(|v| (key, v.clone()))
+        })
+        .collect();
+    Some(ConfigMap {
+        metadata: ObjectMeta {
+            name: Some(skills_name(agent)),
+            labels: Some([(labels::AGENT.to_owned(), agent.to_string())].into()),
+            ..ObjectMeta::default()
+        },
+        data: (!data.is_empty()).then_some(data),
+        ..ConfigMap::default()
+    })
+}
+
+/// Render the objects for one agent: identity, network policy, pod, and the
+/// read-only skill bundle when the template names skills.
+///
+/// # Errors
+/// Returns [`RenderError`] when the template cannot be rendered safely: an
+/// unknown egress target, a short token lifetime, code execution without a
+/// sandbox, or a capability this build does not support.
 pub fn render(
     template: &Template,
     agent: &AgentId,
@@ -207,10 +255,21 @@ pub fn render(
             seccomp_profile: Some(SeccompProfile { type_: "RuntimeDefault".into(), ..SeccompProfile::default() }),
             ..SecurityContext::default()
         }),
-        volume_mounts: Some(vec![
-            VolumeMount { name: "tmp".into(), mount_path: "/tmp".into(), ..VolumeMount::default() },
-            VolumeMount { name: "gateway-token".into(), mount_path: TOKEN_DIR.into(), read_only: Some(true), ..VolumeMount::default() },
-        ]),
+        volume_mounts: Some({
+            let mut m = vec![
+                VolumeMount { name: "tmp".into(), mount_path: "/tmp".into(), ..VolumeMount::default() },
+                VolumeMount { name: "gateway-token".into(), mount_path: TOKEN_DIR.into(), read_only: Some(true), ..VolumeMount::default() },
+            ];
+            if !template.skills.is_empty() {
+                m.push(VolumeMount {
+                    name: "skills".into(),
+                    mount_path: SKILL_DIR.into(),
+                    read_only: Some(true),
+                    ..VolumeMount::default()
+                });
+            }
+            m
+        }),
         ..Container::default()
     };
 
@@ -265,13 +324,31 @@ pub fn render(
                     }),
                     ..Volume::default()
                 },
-            ]),
+            ].into_iter()
+            .chain((!template.skills.is_empty()).then(|| Volume {
+                name: "skills".into(),
+                config_map: Some(k8s_openapi::api::core::v1::ConfigMapVolumeSource {
+                    name: skills_name(agent),
+                    ..k8s_openapi::api::core::v1::ConfigMapVolumeSource::default()
+                }),
+                ..Volume::default()
+            }))
+            .collect()),
             ..PodSpec::default()
         }),
         ..Pod::default()
     };
 
-    Ok(Rendered { service_account, network_policy, pod })
+    let skills = (!template.skills.is_empty()).then(|| ConfigMap {
+        metadata: ObjectMeta {
+            name: Some(skills_name(agent)),
+            namespace: Some(cfg.namespace.clone()),
+            labels: Some(obj_labels.clone()),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    });
+    Ok(Rendered { service_account, network_policy, pod, skills })
 }
 
 /// DNS to kube-dns, the gateway, and each named target. Nothing else.

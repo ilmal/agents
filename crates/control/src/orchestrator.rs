@@ -35,6 +35,8 @@ pub struct Orchestrator {
     pub guard: Guard,
     /// What the cluster supports, read at startup.
     pub cluster: ClusterCaps,
+    /// Where template skills are read from.
+    pub skills: crate::skills::Skills,
 }
 
 /// Result of a spawn attempt, returned to the caller.
@@ -173,7 +175,7 @@ impl Orchestrator {
 
     /// Render and apply; records the result.
     async fn launch(&self, template: &Template, agent: &AgentId, granted: &BTreeSet<Capability>) -> Result<(), OrchestratorError> {
-        let rendered = match render(template, agent, granted, &self.render) {
+        let mut rendered = match render(template, agent, granted, &self.render) {
             Ok(r) => r,
             Err(e) => {
                 self.store.transition(agent.as_str(), &[Status::Starting], Status::Failed).await?;
@@ -181,6 +183,25 @@ impl Orchestrator {
                 return Ok(());
             }
         };
+        // Skills come from the control plane, never from the pod: read each
+        // allowlisted skill's text and hand it over as a read-only ConfigMap.
+        // A template asking for a skill that cannot be read fails the launch
+        // rather than starting an agent with a partial skill set.
+        if let Some(files) = self.skills.load(template).await {
+            if let Some(mut cm) = agents_core::render::skill_bundle(agent, template, &files) {
+                cm.metadata.namespace = Some(self.render.namespace.clone());
+                rendered.skills = Some(cm);
+            } else if !template.skills.is_empty() {
+                self.store.transition(agent.as_str(), &[Status::Starting], Status::Failed).await?;
+                self.store.audit(
+                    "control",
+                    Some(agent.as_str()),
+                    "agent.skills_unavailable",
+                    json!({ "skills": template.skills.iter().map(ToString::to_string).collect::<Vec<_>>() }),
+                ).await?;
+                return Ok(());
+            }
+        }
         match self.spawner.apply(&rendered).await {
             Ok(()) => {
                 self.store.transition(agent.as_str(), &[Status::Starting], Status::Running).await?;

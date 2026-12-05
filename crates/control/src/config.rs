@@ -21,6 +21,10 @@ pub struct Config {
     pub database_url_file: PathBuf,
     /// Directory of `*.yaml` templates.
     pub templates_dir: PathBuf,
+    /// Root of the skills checkout (a pinned commit). Unset: any template that
+    /// asks for a skill fails to launch, rather than starting without it.
+    #[serde(default)]
+    pub skills_dir: Option<PathBuf>,
     /// How agent objects are rendered.
     pub render: RenderConfig,
     /// `kube` applies to the cluster; `dry-run` only logs the objects.

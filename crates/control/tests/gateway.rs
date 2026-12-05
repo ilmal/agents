@@ -130,6 +130,7 @@ async fn world_with(budget: i64, interactive: bool) -> Option<World> {
         spawner: Spawner::DryRun,
         guard: Guard::new(Some(guard.clone())).unwrap(),
         cluster: ClusterCaps::default(),
+        skills: agents_control::skills::Skills::new(None),
     });
     let op = CallerConfig {
         id: CallerId::new("user:op").unwrap(),
