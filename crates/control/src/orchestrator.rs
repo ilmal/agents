@@ -82,6 +82,9 @@ pub enum OrchestratorError {
     Conflict(&'static str),
 }
 
+/// Largest follow-up message, in bytes.
+pub const MAX_FOLLOW_UP: usize = 16 * 1024;
+
 fn new_agent_id() -> AgentId {
     AgentId::from_random(rand::random())
 }
@@ -239,9 +242,7 @@ impl Orchestrator {
     /// Allowed for its own caller with `kill:own`, or anyone with `spawn:*`.
     pub async fn kill(&self, who: &CallerConfig, agent_id: &str) -> Result<(), OrchestratorError> {
         let row = self.store.agent(agent_id).await?.ok_or(OrchestratorError::NotFound)?;
-        let admin = who.scopes.contains(&Scope::SpawnAny) && who.kind != agents_core::model::CallerKind::Mcp;
-        let own = who.scopes.contains(&Scope::KillOwn) && row.caller == who.id.as_str();
-        if !(admin || own) {
+        if !Self::may_act(who, &row) {
             return Err(OrchestratorError::NotFound);
         }
         let agent = AgentId::new(row.id.clone()).map_err(|_| OrchestratorError::NotFound)?;
@@ -252,6 +253,59 @@ impl Orchestrator {
         let changed = self.store.transition(agent_id, &[Status::Parked, Status::Starting, Status::Running], Status::Killed).await?;
         self.store.audit("operator", Some(agent_id), "agent.kill", json!({ "by": who.id, "was_live": changed })).await?;
         Ok(())
+    }
+
+    /// Whether `who` may act on this agent (kill, message, end): its own
+    /// caller with `kill:own`, or an operator with `spawn:*`.
+    fn may_act(who: &CallerConfig, row: &crate::store::AgentRow) -> bool {
+        let admin = who.scopes.contains(&Scope::SpawnAny) && who.kind != agents_core::model::CallerKind::Mcp;
+        let own = who.scopes.contains(&Scope::KillOwn) && row.caller == who.id.as_str();
+        admin || own
+    }
+
+    /// Whether this agent's template is interactive.
+    #[must_use]
+    pub fn interactive(&self, row: &crate::store::AgentRow) -> bool {
+        TemplateId::new(row.template_id.clone()).ok().and_then(|t| self.templates.get(&t)).is_some_and(|t| t.interactive)
+    }
+
+    /// Checks shared by follow-up messages and end requests. MCP callers are
+    /// refused: a follow-up is a new instruction, and theirs must pass the
+    /// semantic guard, which only spawns do.
+    async fn live_session(&self, who: &CallerConfig, agent_id: &str) -> Result<(), OrchestratorError> {
+        let row = self.store.agent(agent_id).await?.ok_or(OrchestratorError::NotFound)?;
+        if !Self::may_act(who, &row) {
+            return Err(OrchestratorError::NotFound);
+        }
+        if who.kind == agents_core::model::CallerKind::Mcp {
+            return Err(OrchestratorError::Forbidden("MCP callers cannot message agents"));
+        }
+        if !self.interactive(&row) {
+            return Err(OrchestratorError::Conflict("template is not interactive"));
+        }
+        if row.status != "running" {
+            return Err(OrchestratorError::Conflict("agent is not running"));
+        }
+        Ok(())
+    }
+
+    /// Send a follow-up message to a live interactive agent. Returns its seq.
+    pub async fn post_message(&self, who: &CallerConfig, agent_id: &str, text: &str) -> Result<i64, OrchestratorError> {
+        if text.trim().is_empty() || text.len() > MAX_FOLLOW_UP {
+            return Err(OrchestratorError::Conflict("message must be 1 to 16384 bytes"));
+        }
+        self.live_session(who, agent_id).await?;
+        let seq = self.store.add_message(agent_id, "operator", "operator", &json!({ "text": text, "by": who.id })).await?;
+        self.store.audit("operator", Some(agent_id), "agent.message", json!({ "by": who.id, "seq": seq, "bytes": text.len() })).await?;
+        Ok(seq)
+    }
+
+    /// Ask a live interactive agent to post its result and exit.
+    pub async fn request_end(&self, who: &CallerConfig, agent_id: &str) -> Result<i64, OrchestratorError> {
+        self.live_session(who, agent_id).await?;
+        let seq = self.store.add_message(agent_id, "operator", "end", &json!({ "by": who.id })).await?;
+        self.store.audit("operator", Some(agent_id), "agent.end_requested", json!({ "by": who.id, "seq": seq })).await?;
+        Ok(seq)
     }
 
     /// Delete the cluster objects of agents that finished more than

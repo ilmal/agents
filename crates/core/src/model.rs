@@ -149,6 +149,10 @@ pub struct Template {
     /// Container resources.
     #[serde(default)]
     pub resources: Resources,
+    /// The agent stays alive after answering and takes follow-up messages
+    /// from the person who started it, until they end the session.
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 /// A template that broke a load-time rule.

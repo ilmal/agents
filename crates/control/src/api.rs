@@ -77,6 +77,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/agents", get(agents))
         .route("/v1/agents/{id}", get(agent))
         .route("/v1/agents/{id}/kill", post(kill))
+        .route("/v1/agents/{id}/messages", get(messages).post(post_message))
+        .route("/v1/agents/{id}/end", post(end))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}", post(decide))
         .route("/v1/audit", get(audit_page))
@@ -144,7 +146,54 @@ async fn agent(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<Stri
         Err(e) => return OrchestratorError::from(e).into_response(),
     };
     let trail = s.orch.store.audit_page(-1, 1000, Some(&id)).await.unwrap_or_default();
-    Json(json!({ "agent": row, "audit": trail })).into_response()
+    let result = s.orch.store.result(&id).await.unwrap_or_default();
+    let interactive = s.orch.interactive(&row);
+    Json(json!({ "agent": row, "audit": trail, "result": result, "interactive": interactive })).into_response()
+}
+
+#[derive(Deserialize)]
+struct MessagesQuery {
+    #[serde(default)]
+    after: i64,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// The transcript, oldest first; page with `after` = the last `seq` seen.
+async fn messages(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<String>, Query(q): Query<MessagesQuery>) -> Response {
+    match s.orch.store.agent(&id).await {
+        Ok(Some(r)) if Orchestrator::sees_all(&c) || r.caller == c.id.as_str() => {}
+        Ok(_) => return OrchestratorError::NotFound.into_response(),
+        Err(e) => return OrchestratorError::from(e).into_response(),
+    }
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    match s.orch.store.messages(&id, q.after, limit, None).await {
+        Ok(v) => {
+            let next = (i64::try_from(v.len()).unwrap_or(0) == limit).then(|| v.last().map(|m| m.seq)).flatten();
+            Json(json!({ "messages": v, "next": next })).into_response()
+        }
+        Err(e) => OrchestratorError::from(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageBody {
+    content: String,
+}
+
+async fn post_message(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<String>, Json(b): Json<MessageBody>) -> Response {
+    match s.orch.post_message(&c, &id, &b.content).await {
+        Ok(seq) => (StatusCode::ACCEPTED, Json(json!({ "seq": seq }))).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn end(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<String>) -> Response {
+    match s.orch.request_end(&c, &id).await {
+        Ok(seq) => (StatusCode::ACCEPTED, Json(json!({ "seq": seq }))).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn kill(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<String>) -> Response {

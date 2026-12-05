@@ -106,6 +106,30 @@ pub struct AgentRow {
     pub usage: AgentUsage,
 }
 
+/// One transcript row.
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageRow {
+    /// Increasing across all agents; page with `after`.
+    pub seq: i64,
+    /// When the gateway saw it.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// system, user, assistant, tool (as the agent claimed, on `llm_in`), or operator.
+    pub role: String,
+    /// What the gateway recorded; see migration 0004.
+    pub kind: String,
+    /// The message.
+    pub content: serde_json::Value,
+}
+
+/// Roles stored as the agent claims them; anything else is stored as `unknown`.
+const AGENT_ROLES: [&str; 4] = ["system", "user", "assistant", "tool"];
+
+fn history_hash(msgs: &[serde_json::Value]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(serde_json::Value::from(msgs.to_vec()).to_string().as_bytes()))
+}
+
 /// One agent's use of the gateway.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct AgentUsage {
@@ -454,14 +478,21 @@ impl Store {
         outcome: &str,
         approval: Option<i64>,
     ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT INTO tool_calls (agent_id, tool, args, outcome, approval_id) VALUES ($1,$2,$3,$4,$5)")
             .bind(agent)
             .bind(tool)
             .bind(args)
             .bind(outcome)
             .bind(approval)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("INSERT INTO messages (agent_id, role, kind, content) VALUES ($1, 'tool', 'tool_call', $2)")
+            .bind(agent)
+            .bind(serde_json::json!({ "tool": tool, "arguments": args, "outcome": outcome, "approval_id": approval }))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -618,6 +649,99 @@ impl Store {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(r.flatten())
+    }
+
+    /// Append a transcript row; returns its `seq`.
+    pub async fn add_message(&self, agent: &str, role: &str, kind: &str, content: &serde_json::Value) -> Result<i64, StoreError> {
+        Ok(sqlx::query_scalar("INSERT INTO messages (agent_id, role, kind, content) VALUES ($1, $2, $3, $4) RETURNING seq")
+            .bind(agent)
+            .bind(role)
+            .bind(kind)
+            .bind(content)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// Transcript rows after `after`, oldest first, optionally only some kinds.
+    pub async fn messages(&self, agent: &str, after: i64, limit: i64, kinds: Option<&[&str]>) -> Result<Vec<MessageRow>, StoreError> {
+        let kinds: Option<Vec<String>> = kinds.map(|k| k.iter().map(|&x| x.to_owned()).collect());
+        let rows = sqlx::query(
+            "SELECT seq, at, role, kind, content FROM messages
+             WHERE agent_id = $1 AND seq > $2 AND ($4::text[] IS NULL OR kind = ANY($4))
+             ORDER BY seq LIMIT $3",
+        )
+        .bind(agent)
+        .bind(after)
+        .bind(limit)
+        .bind(kinds)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(MessageRow {
+                    seq: r.try_get("seq")?,
+                    at: r.try_get("at")?,
+                    role: r.try_get("role")?,
+                    kind: r.try_get("kind")?,
+                    content: r.try_get("content")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Store the part of a model request's message history not stored yet.
+    /// Agents resend their whole history each call; when the stored part is
+    /// a prefix of the new request only the tail is new. Anything else is a
+    /// rewrite of history, stored whole with `rewrite: true` so it shows.
+    pub async fn record_llm_input(&self, agent: &str, msgs: &[serde_json::Value]) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let prev = sqlx::query("SELECT msg_count, msg_hash FROM llm_usage WHERE agent_id = $1 FOR UPDATE")
+            .bind(agent)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let (count, hash): (i32, String) = match prev {
+            Some(r) => (r.try_get("msg_count")?, r.try_get("msg_hash")?),
+            None => (0, String::new()),
+        };
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        let fresh = match msgs.get(..count) {
+            Some(_) if count == 0 => Some(msgs),
+            Some(prefix) if history_hash(prefix) == hash => msgs.get(count..),
+            _ => None,
+        };
+        let insert = "INSERT INTO messages (agent_id, role, kind, content) VALUES ($1, $2, 'llm_in', $3)";
+        if let Some(tail) = fresh {
+            for m in tail {
+                let claimed = m.get("role").and_then(serde_json::Value::as_str).unwrap_or_default();
+                let role = AGENT_ROLES.iter().find(|&&r| r == claimed).copied().unwrap_or("unknown");
+                sqlx::query(insert).bind(agent).bind(role).bind(m).execute(&mut *tx).await?;
+            }
+        } else {
+            let whole = serde_json::json!({ "rewrite": true, "messages": msgs });
+            sqlx::query(insert).bind(agent).bind("unknown").bind(whole).execute(&mut *tx).await?;
+        }
+        sqlx::query(
+            "INSERT INTO llm_usage (agent_id, msg_count, msg_hash) VALUES ($1, $2, $3)
+             ON CONFLICT (agent_id) DO UPDATE SET msg_count = $2, msg_hash = $3",
+        )
+        .bind(agent)
+        .bind(i32::try_from(msgs.len()).unwrap_or(i32::MAX))
+        .bind(history_hash(msgs))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// An interactive agent's latest answer, while it keeps running.
+    pub async fn set_answer(&self, agent: &str, answer: &serde_json::Value) -> Result<bool, StoreError> {
+        let n = sqlx::query("UPDATE agents SET result = $2, updated_at = now() WHERE id = $1 AND status = 'running'")
+            .bind(agent)
+            .bind(answer)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n == 1)
     }
 
     /// Agents that finished more than `after_secs` ago and still have objects

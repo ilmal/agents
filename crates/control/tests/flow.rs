@@ -401,9 +401,22 @@ async fn read_all_sees_everything_and_changes_nothing() {
         "/v1/audit",
         "/v1/audit/verify",
         &format!("/v1/agents/{agent_id}"),
+        &format!("/v1/agents/{agent_id}/messages?after=0&limit=10"),
     ] {
         let r = app.clone().oneshot(get(path)).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK, "{path}");
+    }
+    // Can't write into a conversation or end one, over HTTP either.
+    for (path, body) in [
+        (format!("/v1/agents/{agent_id}/messages"), r#"{"content":"hi"}"#),
+        (format!("/v1/agents/{agent_id}/end"), ""),
+    ] {
+        let rq = Request::post(path.as_str())
+            .header("authorization", "Bearer view-token")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(rq).await.unwrap().status(), StatusCode::NOT_FOUND, "{path}");
     }
     // Reads everything, changes nothing.
     assert!(matches!(

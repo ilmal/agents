@@ -19,6 +19,15 @@
 //! - `GET /v1/task`: the task, the template's purpose and its tools. The
 //!   task never appears in the pod spec, so this is how the agent learns it.
 //! - `POST /v1/heartbeat`: liveness. Every call also counts as one.
+//! - `POST /v1/answer`, `GET /v1/inbox`: interactive templates only. Post
+//!   the answer for one turn (the agent keeps running), then long-poll for a
+//!   follow-up or an end request from the person who started it.
+//!
+//! Everything passes into the transcript (`messages`): what the agent sent
+//! the model (only what's new; a rewritten history is stored whole and
+//! flagged), the replies, every tool call with its decision and return
+//! value, answers and the result. If the agent's input can't be recorded,
+//! the model call doesn't happen.
 //!
 //! A background task raises stall alerts for agents that go quiet. Alerts
 //! only: the pod is never touched.
@@ -387,6 +396,8 @@ pub fn router(g: Arc<Gateway>) -> Router {
         .route("/v1/tools/{name}", post(tool))
         .route("/v1/approvals/{id}", get(approval))
         .route("/v1/result", post(result))
+        .route("/v1/answer", post(answer))
+        .route("/v1/inbox", get(inbox))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(g)
 }
@@ -402,8 +413,15 @@ async fn heartbeat(_a: AgentCtx) -> Response {
 
 async fn task(a: AgentCtx) -> Response {
     let tools: Vec<Value> = a.template.tools.iter().map(|t| json!({ "name": t.name, "sensitivity": t.sensitivity })).collect();
-    Json(json!({ "agent_id": a.id, "template": a.template.id, "purpose": a.template.purpose, "task": a.task, "tools": tools }))
-        .into_response()
+    Json(json!({
+        "agent_id": a.id,
+        "template": a.template.id,
+        "purpose": a.template.purpose,
+        "task": a.task,
+        "tools": tools,
+        "interactive": a.template.interactive,
+    }))
+    .into_response()
 }
 
 async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, String> {
@@ -484,6 +502,16 @@ async fn llm(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(body): Json<Value>
         }
         Err(e) => return store_err(&e),
     }
+    // The transcript is complete or the call doesn't happen.
+    let mut history: Vec<Value> = Vec::new();
+    if let Some(sys) = out.get("system") {
+        history.push(json!({ "role": "system", "content": sys }));
+    }
+    history.extend(out.get("messages").and_then(Value::as_array).cloned().unwrap_or_default());
+    if let Err(e) = g.store.record_llm_input(&a.id, &history).await {
+        let _ = g.store.settle_tokens(&a.id, reserve, 0).await;
+        return store_err(&e);
+    }
     // A fresh request: nothing from the agent's headers goes upstream.
     let mut rq = g.http.post(&cfg.url).timeout(Duration::from_secs(cfg.timeout_secs)).json(&out);
     for (k, v) in &cfg.headers {
@@ -514,6 +542,11 @@ async fn llm(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(body): Json<Value>
     if let Err(e) = g.store.settle_tokens(&a.id, reserve, used).await {
         return store_err(&e);
     }
+    let reply = match (status.is_success(), &parsed) {
+        (true, Some(v)) => v.clone(),
+        _ => json!({ "error": format!("upstream answered {}", status.as_u16()) }),
+    };
+    let _ = g.store.add_message(&a.id, "assistant", "llm_out", &reply).await;
     let _ = g.store.audit("gateway", Some(&a.id), "llm.call", json!({ "status": status.as_u16(), "tokens": used })).await;
     match (status.is_success(), parsed) {
         (true, Some(v)) => Json(v).into_response(),
@@ -635,6 +668,11 @@ async fn execute(g: &Arc<Gateway>, a: &AgentCtx, name: &str, backend: &ToolBacke
     };
     let outcome = if out.is_ok() { "allow" } else { "error" };
     let _ = g.store.record_tool_call(&a.id, name, &args, outcome, approval).await;
+    let returned = match &out {
+        Ok(v) => json!({ "tool": name, "output": v }),
+        Err(m) => json!({ "tool": name, "error": m }),
+    };
+    let _ = g.store.add_message(&a.id, "tool", "tool_result", &returned).await;
     let _ = g.store.audit("gateway", Some(&a.id), "tool.call", json!({ "tool": name, "ok": out.is_ok(), "approval": approval })).await;
     match out {
         Ok(v) => Json(json!({ "result": "ok", "output": v })).into_response(),
@@ -660,6 +698,7 @@ async fn result(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(b): Json<Result
     let text = b.result.to_string();
     match g.store.finish(&a.id, &b.result).await {
         Ok(true) => {
+            let _ = g.store.add_message(&a.id, "assistant", "result", &b.result).await;
             let _ = g
                 .store
                 .audit(
@@ -673,6 +712,56 @@ async fn result(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(b): Json<Result
         }
         Ok(false) => err(StatusCode::CONFLICT, "result already recorded"),
         Err(e) => store_err(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerBody {
+    answer: Value,
+}
+
+/// An interactive agent's answer for one turn. The agent keeps running;
+/// `result` shows the latest answer until the session ends.
+async fn answer(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(b): Json<AnswerBody>) -> Response {
+    if !a.template.interactive {
+        return err(StatusCode::CONFLICT, "not an interactive template; post /v1/result");
+    }
+    match g.store.set_answer(&a.id, &b.answer).await {
+        Ok(true) => {
+            let _ = g.store.add_message(&a.id, "assistant", "answer", &b.answer).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Ok(false) => err(StatusCode::CONFLICT, "agent is not running"),
+        Err(e) => store_err(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct InboxQuery {
+    #[serde(default)]
+    after: i64,
+    #[serde(default)]
+    wait: u64,
+}
+
+/// Longest an inbox poll is held open.
+const INBOX_MAX_WAIT: u64 = 25;
+
+/// Messages from people for an interactive agent (`operator`, `end`) after
+/// `after`, waiting up to `wait` seconds (max 25) for one to arrive. Each
+/// poll counts as a heartbeat, so a session waiting for input never stalls.
+async fn inbox(State(g): State<Arc<Gateway>>, a: AgentCtx, axum::extract::Query(q): axum::extract::Query<InboxQuery>) -> Response {
+    if !a.template.interactive {
+        return err(StatusCode::CONFLICT, "not an interactive template");
+    }
+    let deadline = Instant::now() + Duration::from_secs(q.wait.min(INBOX_MAX_WAIT));
+    loop {
+        match g.store.messages(&a.id, q.after, 50, Some(&["operator", "end"])).await {
+            Ok(v) if !v.is_empty() || Instant::now() >= deadline => return Json(json!({ "messages": v })).into_response(),
+            Ok(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            Err(e) => return store_err(&e),
+        }
     }
 }
 

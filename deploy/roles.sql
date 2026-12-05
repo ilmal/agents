@@ -16,3 +16,5 @@ GRANT SELECT ON _sqlx_migrations TO agents_app;
 GRANT SELECT, INSERT ON tool_calls TO agents_app;
 GRANT USAGE ON SEQUENCE tool_calls_id_seq TO agents_app;
 GRANT SELECT, INSERT, UPDATE ON llm_usage TO agents_app;
+GRANT SELECT, INSERT ON messages TO agents_app;
+GRANT USAGE ON SEQUENCE messages_seq_seq TO agents_app;
