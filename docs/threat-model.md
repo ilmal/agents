@@ -199,9 +199,100 @@ between installing gVisor and trusting it is the untested part: it needs a
 real escape attempt against the installed runtime before that claim is worth
 anything.
 
+### Installing it (needs root on each node)
+
+Both nodes have `/dev/kvm` and containerd v2.2 with `version = 3` config, so
+`runsc` is a runtime handler in the CRI runtime plugin, not a separate daemon.
+Do one node at a time, cn2 first: it carries the scratch workloads, cn1
+carries etcd and the control plane.
+
+1. **Fetch and verify the bundle.** It ships as one verified archive, not
+   loose binaries:
+
+   ```bash
+   BASE=https://storage.googleapis.com/gvisor/releases/release/latest/x86_64
+   curl -O "$BASE/gvisor.tar.bz2" && curl -O "$BASE/gvisor.tar.bz2.sha512"
+   sha512sum -c gvisor.tar.bz2.sha512      # must print OK
+   ```
+
+   A sandbox you have not verified is not a boundary. (Confirmed working
+   2026-12-06: the archive is ~85 MB and contains `runsc`,
+   `containerd-shim-runsc-v1` and a `gvisor-bin/` directory.)
+
+2. **Install into `/usr/local/bin`**, root-owned and executable: `runsc`,
+   `containerd-shim-runsc-v1`, and the `gvisor-bin/` files (the sentry,
+   netgofer and gofer helpers that sit beside `runsc`).
+3. **Register the handler.** In `/etc/containerd/config.toml`, under
+   `[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes]`, add:
+
+   ```toml
+   [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]
+     runtime_type = 'io.containerd.runsc.v1'
+     [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc.options]
+       TypeUrl = 'io.containerd.runsc.v1.options'
+   ```
+
+   Leave `default_runtime_name = 'runc'` alone: gVisor is opt-in per pod,
+   chosen by RuntimeClass, never the default.
+4. **Restart containerd** (`systemctl restart containerd`) and confirm it is
+   healthy with `systemctl status` and `crictl info | grep -i runc`. Restarting
+   it restarts the node's containers, so pod network and DNS can take a minute
+   to settle afterwards.
+5. **Create the RuntimeClass** once, cluster-wide:
+   `kubectl apply` a `RuntimeClass` named `gvisor` with `handler: runsc`.
+6. **Prove it before trusting it.** Run a pod with
+   `runtimeClassName: gvisor` and confirm inside it that
+   `/proc/version` reports gVisor rather than the host kernel. Then a template
+   may declare `runtime: { kind: sandboxed, runtime_class: gvisor }`.
+
+Neither node accepts passwordless sudo and `/etc/containerd` is root-owned, so
+steps 1–4 cannot be scripted from an unprivileged account — they need a person
+with root on the box.
+
 ---
 
-## 8. Supply chain
+## 8. The MCP door
+
+**Protecting:** everything in §1–§7, from a second, machine-driven way in.
+
+**Status:** not built. This section exists so the shape is decided before any
+code does, because it is the one door that lets *other software* spawn agents.
+
+**Attacker:** an MCP client with a stolen token; an MCP client that a third
+party has talked into making a request; the peer agent itself, if its context
+is poisoned.
+
+**What the door must do, when built:**
+
+- **VPN only, and by network, not by convention.** The server binds the tailnet
+  address only (`100.64.0.3`, never `0.0.0.0`), and a NetworkPolicy admits only
+  the tailnet range — the same two-layer shape the dashboard already uses
+  (tailnet-only nginx vhost plus an operator CIDR check in the app). It is
+  never published through the Cloudflare tunnel that serves the landing page,
+  and it never runs in `agents-web`. Being internet-facing is what makes the
+  dashboard's token worth limiting; an MCP door with spawn rights must not be
+  reachable by anything that is not already on the VPN. The check lives in the
+  server, not in a deploy note someone can forget.
+- **Its own caller per integration,** like `mcp:demo` today: its own token, its
+  own template allowlist, its own tier ceiling and rate limit. A token per
+  client, never one shared token for "MCP".
+- **The same two gates as every other spawn.** MCP is a door, not a short cut:
+  L1 and the L2 judge still run, and the judge still cannot be bypassed.
+- **No scope escalation through the door.** An MCP token can only ever be
+  `spawn:tier<=N`; `spawn:*` stays refused for MCP callers by construction.
+- **Read only what it started,** plus whatever `read:all`/`manage:all` a person
+  has explicitly granted. An integration does not get to enumerate everyone
+  else's agents by default.
+
+**Residual risk:** the MCP tool surface itself is attack surface. Every tool it
+exposes has to be one of the existing authenticated routes, with argument-level
+checks, not a generic "call any endpoint" passthrough. And a peer agent driving
+it is still an agent: its requests are data, judged by L2, not instructions
+trusted because they arrived over MCP.
+
+---
+
+## 9. Supply chain
 
 **Protecting:** what an agent is told to do, and what it runs.
 
