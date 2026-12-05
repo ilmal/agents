@@ -13,6 +13,7 @@
 //! follow-up from the person who started the agent (or their "end"), and run
 //! another turn with the whole conversation. 30 idle minutes end the session.
 
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -111,7 +112,7 @@ fn read_skills() -> String {
     }
     let mut out = String::from("\nSkills you must follow:\n");
     for (name, text) in skills {
-        out.push_str(&format!("\n<skill name=\"{name}\">\n{text}\n</skill>\n"));
+        let _ = write!(out, "\n<skill name=\"{name}\">\n{text}\n</skill>\n");
     }
     out
 }

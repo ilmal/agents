@@ -208,6 +208,11 @@ async fn finished_agents_are_reaped_once_and_running_ones_never() {
     let Some(w) = world(true).await else { return eprintln!("AGENTS_TEST_PG unset: skipped") };
     let mcp = &w.cfg.callers[1];
     let SpawnResult::Spawned { agent_id: done } = w.orch.spawn(mcp, req("docs-summarizer")).await.unwrap() else { panic!("spawn") };
+    // A running agent well past the start-up grace. In dry-run mode the
+    // spawner can't see pods, and "can't tell" must never read as "gone".
+    let SpawnResult::Spawned { agent_id: live } = w.orch.spawn(mcp, req("docs-summarizer")).await.unwrap() else { panic!("spawn") };
+    let pool = sqlx::PgPool::connect(&w.db_url).await.unwrap();
+    sqlx::query("UPDATE agents SET created_at = now() - interval '1 hour' WHERE id = $1").bind(&live).execute(&pool).await.unwrap();
     assert!(w.orch.store.finish(&done, &serde_json::json!({ "answer": 1 })).await.unwrap());
     assert_eq!(w.orch.reap(3600).await.unwrap(), 0, "not old enough yet");
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -216,6 +221,9 @@ async fn finished_agents_are_reaped_once_and_running_ones_never() {
     assert_eq!(w.orch.reap(0).await.unwrap(), 0, "a reaped agent is not reaped again");
     let row = w.orch.store.agent(&done).await.unwrap().unwrap();
     assert_eq!(row.status, "done", "the row and its result stay");
+    let live_row = w.orch.store.agent(&live).await.unwrap().unwrap();
+    assert_eq!(live_row.status, "running", "an unobservable pod is not a stopped pod");
+    assert!(w.orch.store.reaped_at(&live).await.unwrap().is_none());
     let all = w.orch.store.audit_all().await.unwrap();
     assert_eq!(events(&all).last().map(String::as_str), Some("agent.reaped"));
     agents_core::audit::verify(&all).unwrap();
@@ -392,7 +400,9 @@ async fn app_role_cannot_rewrite_the_audit_log() {
     w.orch.spawn(&w.cfg.callers[0], req("docs-summarizer")).await.unwrap();
     let owner = sqlx::PgPool::connect(&w.db_url).await.unwrap();
     let role = format!("app_{:08x}", rand::random::<u32>());
-    let roles = include_str!("../../../deploy/roles.sql").replace("agents_app", &role);
+    // Roles are cluster-wide, so both get a fresh name per run.
+    let backup = format!("backup_{:08x}", rand::random::<u32>());
+    let roles = include_str!("../../../deploy/roles.sql").replace("agents_app", &role).replace("agents_backup", &backup);
     for stmt in roles.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let stmt: String = stmt.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
         if stmt.trim().is_empty() {

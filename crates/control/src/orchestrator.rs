@@ -339,17 +339,19 @@ impl Orchestrator {
         // `running` forever: nothing else observes the pod. Mark those failed
         // so they are swept below and stop looking alive on the dashboard.
         for id in self.store.running_ids().await? {
-            if let Ok(agent) = AgentId::new(id.clone())
-                && let Ok(None) = self.spawner.pod_phase(&object_name(&agent)).await
-            {
-                // No pod at all. Give a just-started agent a moment before
-                // calling it failed: the pod may not exist yet.
-                if let Ok(Some(row)) = self.store.agent(&id).await
-                    && row.created_at < time::OffsetDateTime::now_utc() - time::Duration::minutes(2)
-                {
-                    self.store.transition(&id, &[Status::Running], Status::Failed).await?;
-                    self.store.audit("control", Some(&id), "agent.pod_vanished", json!({})).await?;
-                }
+            let Ok(agent) = AgentId::new(id.clone()) else { continue };
+            // Only a definite "stopped" counts; an API error or dry-run's
+            // "can't tell" leaves the agent alone.
+            let Ok(Some(true)) = self.spawner.pod_stopped(&object_name(&agent)).await else { continue };
+            // Give a just-started agent a moment: its pod may not exist yet.
+            let Ok(Some(row)) = self.store.agent(&id).await else { continue };
+            if row.created_at > time::OffsetDateTime::now_utc() - time::Duration::minutes(2) {
+                continue;
+            }
+            // Audit only if this sweep made the change; the agent may have
+            // posted its result between the two reads.
+            if self.store.transition(&id, &[Status::Running], Status::Failed).await? {
+                self.store.audit("control", Some(&id), "agent.pod_stopped", json!({})).await?;
             }
         }
         let mut n = 0;

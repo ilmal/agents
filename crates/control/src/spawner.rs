@@ -40,27 +40,33 @@ impl Spawner {
         Ok(Self::Kube { client: Client::try_default().await?, namespace })
     }
 
-    /// `RuntimeClass` names that exist. Empty in dry-run mode, so code
-    /// execution is refused there as well.
-    /// The pod's phase, if the pod still exists.
+    /// Whether the agent's pod has stopped for good: deleted, or terminated.
     ///
-    /// A pod that exits without posting a result leaves its agent `running`
-    /// forever, because nothing else notices. The reaper uses this to tell a
-    /// live agent from one whose pod is already gone.
-    pub async fn pod_phase(&self, object_name: &str) -> Result<Option<String>, SpawnError> {
+    /// Pods run with `restartPolicy: Never`, so a runner that crashes leaves
+    /// its pod behind in phase `Failed` rather than disappearing. A pod that
+    /// exits without posting a result would leave its agent `running` forever,
+    /// because nothing else notices; the reaper uses this to find those.
+    /// `None` means "can't tell" (dry-run mode), which must never be read as
+    /// "gone".
+    pub async fn pod_stopped(&self, object_name: &str) -> Result<Option<bool>, SpawnError> {
         match self {
             Self::DryRun => Ok(None),
             Self::Kube { client, namespace } => {
                 let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
                 match pods.get(object_name).await {
-                    Ok(p) => Ok(p.status.and_then(|s| s.phase)),
-                    Err(kube::Error::Api(s)) if s.code == 404 => Ok(None),
+                    Ok(p) => {
+                        let phase = p.status.and_then(|s| s.phase);
+                        Ok(Some(matches!(phase.as_deref(), Some("Failed" | "Succeeded"))))
+                    }
+                    Err(kube::Error::Api(s)) if s.code == 404 => Ok(Some(true)),
                     Err(e) => Err(e.into()),
                 }
             }
         }
     }
 
+    /// `RuntimeClass` names that exist. Empty in dry-run mode, so code
+    /// execution is refused there as well.
     pub async fn runtime_classes(&self) -> Result<BTreeSet<String>, SpawnError> {
         match self {
             Self::DryRun => Ok(BTreeSet::new()),
