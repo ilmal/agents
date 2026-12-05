@@ -41,6 +41,9 @@ container escape.
 that and is not installed yet (§7), which is why code execution is refused
 until it is.
 
+A runner that dies is noticed: its pod stops being `Running` and the reaper
+fails the agent within about a minute, rather than leaving it looking alive.
+
 ---
 
 ## 2. Cluster secrets and other namespaces' credentials
@@ -146,6 +149,12 @@ item; forge a caller.
 holds is deliberately weak (read all, spawn low, manage agents, never approve),
 so a compromise of that pod is bounded by §3 and §6 rather than by trust.
 
+Two liveness facts worth having here rather than in a runbook: an agent whose
+runner process dies is detected and marked failed within about a minute (its
+pod stops being `Running`, whether it exited cleanly, crashed, or vanished),
+and a change to a mounted ConfigMap, Secret or template rolls the pods that
+read it, so a rotated credential takes effect rather than lingering.
+
 ---
 
 ## 6. Audit integrity
@@ -210,6 +219,9 @@ image under the same tag; change a template's tool list.
   checkout.
 - Templates are versioned, and a spawn records the version it used. An approval
   that names a stale version is refused rather than silently applied.
+- A template or skill change rolls the pods that mount it (the inputs hash), so
+  what an agent runs with matches what the template says now, not what it said
+  when the pod started.
 - Images are pinned by tag, not `latest`; the registry requires credentials.
 
 **Residual risk:** a mutable image tag plus `IfNotPresent` can serve stale code
