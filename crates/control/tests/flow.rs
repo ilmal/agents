@@ -148,6 +148,13 @@ async fn world(with_guard: bool) -> Option<World> {
                 &["read:all"],
                 Some(&[]),
             ),
+            caller(
+                "user:dashboard",
+                CallerKind::User,
+                "manage-token",
+                &["spawn:tier<=low", "manage:all", "read:all"],
+                Some(&["docs-summarizer", "refund-reconciler"]),
+            ),
         ],
         reap_after_secs: 600,
     };
@@ -210,6 +217,35 @@ async fn finished_agents_are_reaped_once_and_running_ones_never() {
     let all = w.orch.store.audit_all().await.unwrap();
     assert_eq!(events(&all).last().map(String::as_str), Some("agent.reaped"));
     agents_core::audit::verify(&all).unwrap();
+}
+
+#[tokio::test]
+async fn manage_all_manages_everyone_but_never_approves_or_widens_a_gate() {
+    let Some(w) = world(true).await else { return eprintln!("AGENTS_TEST_PG unset: skipped") };
+    let (op, mcp, manager) = (&w.cfg.callers[0], &w.cfg.callers[1], &w.cfg.callers[3]);
+    assert!(Orchestrator::sees_all(manager));
+    // Kills an agent someone else spawned.
+    let SpawnResult::Spawned { agent_id: theirs } = w.orch.spawn(mcp, req("docs-summarizer")).await.unwrap() else { panic!() };
+    w.orch.kill(manager, &theirs).await.unwrap();
+    assert_eq!(w.orch.store.agent(&theirs).await.unwrap().unwrap().status, "killed");
+    // Can't approve a parked spawn: that is the human gate.
+    let SpawnResult::Parked { approval_id, .. } = w.orch.spawn(op, req("refund-reconciler")).await.unwrap() else { panic!() };
+    assert!(matches!(w.orch.decide(manager, approval_id, true).await, Err(OrchestratorError::Forbidden(_))));
+    // Its own spawns stay within its tier, even for an allowlisted template.
+    let r = w.orch.spawn(manager, req("refund-reconciler")).await.unwrap();
+    let SpawnResult::Denied { reason, .. } = r else { panic!("tier escalation") };
+    assert!(reason.contains("tier"), "{reason}");
+    // Capabilities the template doesn't grant are refused.
+    let mut wants = req("docs-summarizer");
+    wants.requested_capabilities = vec![agents_core::model::Capability::CodeExec];
+    let SpawnResult::Denied { reason, .. } = w.orch.spawn(manager, wants).await.unwrap() else { panic!("capability escalation") };
+    assert!(reason.contains("capabilities-grantable"), "{reason}");
+    // The same scope on an MCP caller grants nothing beyond its own agents.
+    let mut as_mcp = manager.clone();
+    as_mcp.kind = CallerKind::Mcp;
+    assert!(!Orchestrator::sees_all(&as_mcp));
+    let SpawnResult::Spawned { agent_id: other } = w.orch.spawn(op, req("docs-summarizer")).await.unwrap() else { panic!() };
+    assert!(matches!(w.orch.kill(&as_mcp, &other).await, Err(OrchestratorError::NotFound)));
 }
 
 #[tokio::test]

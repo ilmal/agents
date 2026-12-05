@@ -256,9 +256,11 @@ impl Orchestrator {
     }
 
     /// Whether `who` may act on this agent (kill, message, end): its own
-    /// caller with `kill:own`, or an operator with `spawn:*`.
+    /// caller with `kill:own`, or an operator with `spawn:*` or `manage:all`.
+    /// Never approval: that is `decide`, which needs `approve:LEVEL`.
     fn may_act(who: &CallerConfig, row: &crate::store::AgentRow) -> bool {
-        let admin = who.scopes.contains(&Scope::SpawnAny) && who.kind != agents_core::model::CallerKind::Mcp;
+        let admin = (who.scopes.contains(&Scope::SpawnAny) || who.scopes.contains(&Scope::ManageAll))
+            && who.kind != agents_core::model::CallerKind::Mcp;
         let own = who.scopes.contains(&Scope::KillOwn) && row.caller == who.id.as_str();
         admin || own
     }
@@ -330,10 +332,13 @@ impl Orchestrator {
     }
 
     /// Whether `who` may see everything or only its own agents: operators
-    /// (`spawn:*`) and read-only viewers (`read:all`), never MCP callers.
+    /// (`spawn:*`), managers (`manage:all`) and read-only viewers
+    /// (`read:all`), never MCP callers.
     #[must_use]
     pub fn sees_all(who: &CallerConfig) -> bool {
         who.kind != agents_core::model::CallerKind::Mcp
-            && (who.scopes.contains(&Scope::SpawnAny) || who.scopes.contains(&Scope::ReadAll))
+            && (who.scopes.contains(&Scope::SpawnAny)
+                || who.scopes.contains(&Scope::ReadAll)
+                || who.scopes.contains(&Scope::ManageAll))
     }
 }

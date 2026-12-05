@@ -271,6 +271,10 @@ pub enum Scope {
     /// nothing else (no spawn, kill or approve). For dashboards. Refused
     /// for MCP callers.
     ReadAll,
+    /// `manage:all`: may see every agent and kill, message or end any of
+    /// them. Never approves (that needs `approve:LEVEL`) and widens no gate.
+    /// Refused for MCP callers.
+    ManageAll,
 }
 
 impl Scope {
@@ -282,6 +286,7 @@ impl Scope {
             "kill:own" => Ok(Self::KillOwn),
             "read:agents" => Ok(Self::ReadAgents),
             "read:all" => Ok(Self::ReadAll),
+            "manage:all" => Ok(Self::ManageAll),
             _ => {
                 if let Some(l) = s.strip_prefix("spawn:tier<=") {
                     Level::parse(l).map(Self::SpawnUpTo).ok_or_else(bad)
@@ -304,6 +309,7 @@ impl Scope {
             Self::KillOwn => "kill:own".into(),
             Self::ReadAgents => "read:agents".into(),
             Self::ReadAll => "read:all".into(),
+            Self::ManageAll => "manage:all".into(),
         }
     }
 }
@@ -434,6 +440,7 @@ tools:
             "kill:own",
             "read:agents",
             "read:all",
+            "manage:all",
         ] {
             assert_eq!(Scope::parse(s).map(|x| x.render()), Ok(s.to_owned()));
         }
