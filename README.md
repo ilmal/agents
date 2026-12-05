@@ -208,10 +208,12 @@ Early, built in the open. What exists today:
 - [x] **Tool gateway**: the only path for model and tool calls, with per-agent token budgets, tool tiers and single-use approvals
 - [x] **Runner**: the program inside an agent pod; a model loop whose only door is the gateway
 - [x] **Heartbeat and stall alerts**, and cleanup of finished agents
-- [ ] **`agentsctl`**: kill, approve, deny, audit verify from the terminal
-- [ ] **Pinned skill bundles**: skills checked out at a commit SHA, mounted read-only
+- [x] **`agentsctl`**: list, show, transcript, pending, approve, deny, kill, say, end, spawn, audit verify
+- [x] **Pinned skill bundles**: a skill subset from a fixed commit, mounted read-only at `/skills` and read into the agent's prompt
+- [x] **Offsite database backup**: every 6 hours to another host, with its own read-only role
+- [x] **Threat model**: one section per asset — [`docs/threat-model.md`](docs/threat-model.md)
 - [ ] **MCP door**: spawn from MCP clients, limited to an allowlist of templates per token
-- [ ] **gVisor**: sandboxed code execution
+- [ ] **gVisor**: sandboxed code execution (needs root on the nodes; code execution is refused until it exists)
 
 ## Repository layout
 
