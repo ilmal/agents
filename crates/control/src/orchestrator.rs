@@ -15,6 +15,7 @@ use serde_json::json;
 
 use crate::config::CallerConfig;
 use crate::guard_client::Guard;
+use crate::metrics::{classify_l2, reason, Decision, Layer};
 use crate::spawner::Spawner;
 use crate::store::{Status, Store, StoreError};
 
@@ -108,9 +109,15 @@ impl Orchestrator {
         self.store
             .audit("control", None, "spawn.l1", json!({ "caller": caller_id, "template": req.template_id, "passed": l1.passed(), "checks": l1.checks }))
             .await?;
+        let metrics = self.store.metrics();
+        // Only registered templates become label values; a caller-supplied id never does.
+        let (tpl_label, tier_label) = template.map_or(("unknown", "unknown"), |t| (t.id.as_str(), t.tier.as_str()));
         let Some(template) = template.filter(|_| l1.passed()) else {
             self.store.finish_attempt(attempt, "deny:l1").await?;
             self.store.audit("control", None, "spawn.deny", json!({ "caller": caller_id, "layer": "l1", "failed": l1.failed() })).await?;
+            let failed = l1.failed();
+            failed.iter().copied().for_each(|c| metrics.l1_check_failed(c));
+            metrics.spawn_decision(Decision::Denied, Layer::L1, failed.first().copied().unwrap_or(reason::L1_UNKNOWN), tpl_label, tier_label);
             return Ok(SpawnResult::Denied { reason: format!("L1: {}", l1.failed().join(", ")), checks: Some(l1) });
         };
 
@@ -125,6 +132,7 @@ impl Orchestrator {
             .await?;
         let level = template.tier.max(Level::High);
         let level = if template.tier == Level::Critical { Level::Critical } else { level };
+        let l2_code = classify_l2(&l2);
         let outcome = combine(true, level, Some(l2));
 
         let granted: BTreeSet<Capability> = req.requested_capabilities.iter().copied().collect();
@@ -135,6 +143,7 @@ impl Orchestrator {
             Outcome::Deny { reason } => {
                 self.store.finish_attempt(attempt, "deny:l2").await?;
                 self.store.audit("control", None, "spawn.deny", json!({ "caller": caller_id, "layer": "l2", "reason": reason })).await?;
+                metrics.spawn_decision(Decision::Denied, Layer::L2, l2_code, tpl_label, tier_label);
                 Ok(SpawnResult::Denied { reason, checks: None })
             }
             Outcome::Park { reason } => {
@@ -143,11 +152,13 @@ impl Orchestrator {
                     .insert_agent(agent.as_str(), template.id.as_str(), template.version, template.tier.as_str(), caller_id, Status::Parked, &req_json, &granted_s, caller.policy.max_running)
                     .await?
                 {
-                    return self.lost_race(attempt, caller_id).await;
+                    return self.lost_race(attempt, caller_id, tpl_label, tier_label).await;
                 }
                 let approval = self.store.insert_approval(agent.as_str(), "spawn", None, &req_json, template.tier.as_str(), &reason).await?;
                 self.store.finish_attempt(attempt, "park").await?;
                 self.store.audit("control", Some(agent.as_str()), "spawn.park", json!({ "approval": approval, "reason": reason })).await?;
+                let (layer, code) = if l2_code == reason::L2_ESCALATE { (Layer::L2, l2_code) } else { (Layer::Approval, reason::NEEDS_PERSON) };
+                metrics.spawn_decision(Decision::Parked, layer, code, tpl_label, tier_label);
                 Ok(SpawnResult::Parked { agent_id: agent.to_string(), approval_id: approval, reason })
             }
             Outcome::Allow => {
@@ -156,10 +167,11 @@ impl Orchestrator {
                     .insert_agent(agent.as_str(), template.id.as_str(), template.version, template.tier.as_str(), caller_id, Status::Starting, &req_json, &granted_s, caller.policy.max_running)
                     .await?
                 {
-                    return self.lost_race(attempt, caller_id).await;
+                    return self.lost_race(attempt, caller_id, tpl_label, tier_label).await;
                 }
                 self.store.finish_attempt(attempt, "allow").await?;
                 self.store.audit("control", Some(agent.as_str()), "spawn.allow", json!({ "template": template.id, "version": template.version, "granted": granted_s })).await?;
+                metrics.spawn_decision(Decision::Allowed, Layer::L2, reason::OK, tpl_label, tier_label);
                 self.launch(template, &agent, &granted).await?;
                 Ok(SpawnResult::Spawned { agent_id: agent.to_string() })
             }
@@ -167,9 +179,12 @@ impl Orchestrator {
     }
 
     /// Another spawn from the same caller took the last slot while L2 ran.
-    async fn lost_race(&self, attempt: i64, caller_id: &str) -> Result<SpawnResult, OrchestratorError> {
+    async fn lost_race(&self, attempt: i64, caller_id: &str, template: &str, tier: &str) -> Result<SpawnResult, OrchestratorError> {
         self.store.finish_attempt(attempt, "deny:concurrency").await?;
         self.store.audit("control", None, "spawn.deny", json!({ "caller": caller_id, "layer": "l1", "failed": ["concurrency-limit"], "note": "rechecked at insert" })).await?;
+        let m = self.store.metrics();
+        m.l1_check_failed("concurrency-limit");
+        m.spawn_decision(Decision::Denied, Layer::L1, "concurrency-limit", template, tier);
         Ok(SpawnResult::Denied { reason: "L1: concurrency-limit".into(), checks: None })
     }
 
@@ -180,6 +195,7 @@ impl Orchestrator {
             Err(e) => {
                 self.store.transition(agent.as_str(), &[Status::Starting], Status::Failed).await?;
                 self.store.audit("control", Some(agent.as_str()), "agent.render_failed", json!({ "error": e.to_string() })).await?;
+                self.store.metrics().launch_failed("render");
                 return Ok(());
             }
         };
@@ -199,6 +215,7 @@ impl Orchestrator {
                     "agent.skills_unavailable",
                     json!({ "skills": template.skills.iter().map(ToString::to_string).collect::<Vec<_>>() }),
                 ).await?;
+                self.store.metrics().launch_failed("skills");
                 return Ok(());
             }
         }
@@ -210,6 +227,7 @@ impl Orchestrator {
             Err(e) => {
                 self.store.transition(agent.as_str(), &[Status::Starting], Status::Failed).await?;
                 self.store.audit("control", Some(agent.as_str()), "agent.apply_failed", json!({ "error": e.to_string() })).await?;
+                self.store.metrics().launch_failed("apply");
             }
         }
         Ok(())
@@ -229,12 +247,15 @@ impl Orchestrator {
         self.store
             .audit("operator", Some(&decided.agent_id), if approve { "approval.approve" } else { "approval.deny" }, json!({ "approval": approval_id, "by": who.id }))
             .await?;
+        let waited = (time::OffsetDateTime::now_utc() - decided.created_at).as_seconds_f64();
+        self.store.metrics().approval_decided(&decided.kind, &decided.level, approve, waited);
 
         if decided.kind != "spawn" {
             return Ok(decided.decision.unwrap_or_default());
         }
         if !approve {
             self.store.transition(&decided.agent_id, &[Status::Parked], Status::Denied).await?;
+            self.approval_spawn_decision(Decision::Denied, reason::OPERATOR_DENIED, &decided.agent_id, &decided.level).await;
             return Ok("denied".into());
         }
         let row = self.store.agent(&decided.agent_id).await?.ok_or(OrchestratorError::NotFound)?;
@@ -244,6 +265,7 @@ impl Orchestrator {
             // The template changed while parked: the approval was for a grant that no longer exists.
             self.store.transition(&row.id, &[Status::Parked], Status::Failed).await?;
             self.store.audit("control", Some(&row.id), "spawn.stale_template", json!({ "parked_version": row.template_version, "current": template.version })).await?;
+            self.approval_spawn_decision(Decision::Denied, reason::STALE_TEMPLATE, &row.id, &decided.level).await;
             return Err(OrchestratorError::Conflict("template changed since the spawn was parked"));
         }
         if !self.store.transition(&row.id, &[Status::Parked], Status::Starting).await? {
@@ -256,7 +278,18 @@ impl Orchestrator {
             .filter_map(|g| serde_json::from_value(serde_json::Value::String(g.clone())).ok())
             .collect();
         self.launch(template, &agent, &granted).await?;
+        self.approval_spawn_decision(Decision::Allowed, reason::APPROVED, &row.id, &decided.level).await;
         Ok("approved".into())
+    }
+
+    /// Count a person's decision on a parked spawn.
+    async fn approval_spawn_decision(&self, d: Decision, why: &'static str, agent_id: &str, tier: &str) {
+        let row = self.store.agent(agent_id).await.ok().flatten();
+        let template = row
+            .and_then(|r| TemplateId::new(r.template_id).ok())
+            .and_then(|t| self.templates.get_key_value(&t).map(|(k, _)| k.as_str().to_owned()))
+            .unwrap_or_else(|| "unknown".to_owned());
+        self.store.metrics().spawn_decision(d, Layer::Approval, why, &template, tier);
     }
 
     /// Kill an agent: delete its objects (voids its token) and mark it.
@@ -267,11 +300,14 @@ impl Orchestrator {
             return Err(OrchestratorError::NotFound);
         }
         let agent = AgentId::new(row.id.clone()).map_err(|_| OrchestratorError::NotFound)?;
+        let started = std::time::Instant::now();
         if let Err(e) = self.spawner.delete(&object_name(&agent)).await {
+            self.store.metrics().kill(false, started.elapsed());
             self.store.audit("control", Some(agent_id), "agent.kill_failed", json!({ "by": who.id, "error": e.to_string() })).await?;
             return Err(OrchestratorError::Conflict("delete failed; see audit log"));
         }
         let changed = self.store.transition(agent_id, &[Status::Parked, Status::Starting, Status::Running], Status::Killed).await?;
+        self.store.metrics().kill(true, started.elapsed());
         self.store.audit("operator", Some(agent_id), "agent.kill", json!({ "by": who.id, "was_live": changed })).await?;
         Ok(())
     }
@@ -352,6 +388,7 @@ impl Orchestrator {
             // posted its result between the two reads.
             if self.store.transition(&id, &[Status::Running], Status::Failed).await? {
                 self.store.audit("control", Some(&id), "agent.pod_stopped", json!({})).await?;
+                self.store.metrics().reaper_action("pod_stopped");
             }
         }
         let mut n = 0;
@@ -361,10 +398,12 @@ impl Orchestrator {
                 Ok(()) => {
                     self.store.mark_reaped(&id).await?;
                     self.store.audit("control", Some(&id), "agent.reaped", json!({ "objects": ["Pod", "ServiceAccount", "NetworkPolicy", "ConfigMap"] })).await?;
+                    self.store.metrics().reaper_action("reaped");
                     n += 1;
                 }
                 Err(e) => {
                     self.store.audit("control", Some(&id), "agent.reap_failed", json!({ "error": e.to_string() })).await?;
+                    self.store.metrics().reaper_action("reap_failed");
                 }
             }
         }

@@ -173,6 +173,7 @@ pub struct ApprovalRow {
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
+    metrics: std::sync::Arc<crate::metrics::Metrics>,
 }
 
 fn now_rfc3339() -> String {
@@ -211,7 +212,13 @@ impl Store {
                 Some(_) => {}
             }
         }
-        Ok(Self { pool })
+        Ok(Self { pool, metrics: std::sync::Arc::default() })
+    }
+
+    /// This process's metrics, shared by every clone of the store.
+    #[must_use]
+    pub fn metrics(&self) -> &std::sync::Arc<crate::metrics::Metrics> {
+        &self.metrics
     }
 
     /// Apply pending migrations. Run with the database owner's URL.
@@ -286,6 +293,12 @@ impl Store {
     /// Append to the audit chain. Serialized with an advisory lock so two
     /// writers can't fork the chain.
     pub async fn audit(&self, source: &str, agent: Option<&str>, event: &str, detail: serde_json::Value) -> Result<Entry, StoreError> {
+        let r = self.append_audit(source, agent, event, detail).await;
+        self.metrics.audit_write(source, r.is_ok());
+        r
+    }
+
+    async fn append_audit(&self, source: &str, agent: Option<&str>, event: &str, detail: serde_json::Value) -> Result<Entry, StoreError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(AUDIT_LOCK).execute(&mut *tx).await?;
         let last = sqlx::query("SELECT seq, at, source, agent, event, detail, prev, hash FROM audit ORDER BY seq DESC LIMIT 1")
@@ -805,6 +818,35 @@ impl Store {
         rows.iter()
             .map(|r| Ok((r.try_get("id")?, r.try_get("last_heartbeat")?)))
             .collect()
+    }
+}
+
+impl Store {
+    /// What the scrape reports from the database: agents by status, stalled
+    /// agents, open approvals and the audit log's size. Counts only; nothing
+    /// per agent leaves this function.
+    pub async fn metrics_snapshot(&self) -> Result<crate::metrics::StoreSnapshot, StoreError> {
+        let mut snap = crate::metrics::StoreSnapshot::default();
+        let by_status = sqlx::query("SELECT status, count(*) AS n FROM agents GROUP BY status").fetch_all(&self.pool).await?;
+        for r in &by_status {
+            snap.agents_by_status.insert(r.try_get("status")?, r.try_get("n")?);
+        }
+        snap.stalled = sqlx::query_scalar("SELECT count(*) FROM agents WHERE status = 'running' AND stall_alerted_at IS NOT NULL")
+            .fetch_one(&self.pool)
+            .await?;
+        let pending = sqlx::query(
+            "SELECT kind, count(*) AS n, COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::float8 AS oldest
+             FROM approvals WHERE decided_at IS NULL GROUP BY kind",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for r in &pending {
+            snap.pending.insert(r.try_get("kind")?, (r.try_get("n")?, r.try_get("oldest")?));
+        }
+        let audit = sqlx::query("SELECT count(*) AS n, COALESCE(max(seq), -1) AS head FROM audit").fetch_one(&self.pool).await?;
+        snap.audit_entries = audit.try_get("n")?;
+        snap.audit_head = audit.try_get("head")?;
+        Ok(snap)
     }
 }
 

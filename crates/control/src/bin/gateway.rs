@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use agents_control::config::load_templates;
 use agents_control::gateway::{Gateway, GatewayConfig, Verifier, router};
+use agents_control::metrics::scrape_router;
 use agents_control::store::Store;
 
 #[tokio::main]
@@ -36,6 +37,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("no guard configured: high and critical tool calls will be denied (fail closed)");
     }
     tracing::info!(templates = g.templates.len(), tools = g.cfg.tools.len(), llm = g.cfg.llm.is_some(), "starting");
+    g.store.metrics().set_process_info("gateway");
+
+    // Metrics go on their own listener, never on the one agent pods reach.
+    if let Some(m) = &g.cfg.metrics {
+        let app = scrape_router(g.store.metrics().clone(), &m.token_sha256);
+        let listener = tokio::net::TcpListener::bind(&m.bind).await?;
+        tracing::info!(bind = %m.bind, "metrics listening");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!(error = %e, "metrics listener stopped");
+            }
+        });
+    }
 
     let stalls = g.clone();
     tokio::spawn(async move {

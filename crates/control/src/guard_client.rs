@@ -3,13 +3,15 @@
 //! (no config, timeout, HTTP error, bad reply) is a `GuardFailure`, which
 //! `agents_core::guard::combine` turns into a deny.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agents_core::guard::{parse_reply, GuardFailure, GuardReply};
 use agents_core::model::{SpawnRequest, Template};
 use serde_json::json;
 
 use crate::config::GuardConfig;
+use crate::metrics::{GuardKind, Metrics};
 
 /// The judge's fixed instructions. Public on purpose: the guard is one
 /// layer, and the deterministic controls must hold even if it is fooled.
@@ -33,6 +35,7 @@ pub struct Guard {
     cfg: Option<GuardConfig>,
     key: Option<String>,
     http: reqwest::Client,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl Guard {
@@ -44,7 +47,14 @@ impl Guard {
         };
         let timeout = Duration::from_secs(cfg.as_ref().map_or(20, |c| c.timeout_secs));
         let http = reqwest::Client::builder().timeout(timeout).build().map_err(std::io::Error::other)?;
-        Ok(Self { cfg, key, http })
+        Ok(Self { cfg, key, http, metrics: None })
+    }
+
+    /// Record every call's latency and verdict (or failure) here.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Whether a judge is configured at all.
@@ -69,7 +79,7 @@ impl Guard {
             "caller": { "type": req.caller_identity.kind, "id": req.caller_identity.id },
             "recent_requests_from_this_caller": recent,
         });
-        self.ask(&data).await
+        self.ask(GuardKind::Spawn, &data).await
     }
 
     /// Judge one tool call against the agent's declared task and its recent calls.
@@ -88,11 +98,24 @@ impl Guard {
             "call": { "tool": tool, "arguments": args },
             "recent_calls_from_this_agent": recent_calls,
         });
-        self.ask(&data).await
+        self.ask(GuardKind::Tool, &data).await
     }
 
-    async fn ask(&self, data: &serde_json::Value) -> Result<GuardReply, GuardFailure> {
-        let cfg = self.cfg.as_ref().ok_or_else(|| GuardFailure::Unavailable("no guard configured".into()))?;
+    /// One judge call, timed and counted. Every failure here is a fail-closed denial downstream.
+    async fn ask(&self, kind: GuardKind, data: &serde_json::Value) -> Result<GuardReply, GuardFailure> {
+        let start = Instant::now();
+        let answer = self.ask_judge(data).await;
+        if let Some(m) = &self.metrics {
+            // No config means no call was made: count it, but there is no latency to record.
+            let took = (!matches!(answer, Err((_, "unconfigured")))).then(|| start.elapsed());
+            m.guard_call(kind, answer.as_ref().map(|r| r.verdict).map_err(|(_, why)| *why), took);
+        }
+        answer.map_err(|(failure, _)| failure)
+    }
+
+    /// The call itself. A failure carries the reason code used for metrics.
+    async fn ask_judge(&self, data: &serde_json::Value) -> Result<GuardReply, (GuardFailure, &'static str)> {
+        let cfg = self.cfg.as_ref().ok_or_else(|| (GuardFailure::Unavailable("no guard configured".into()), "unconfigured"))?;
         let body = json!({
             "model": cfg.model,
             "max_tokens": 400,
@@ -107,11 +130,12 @@ impl Guard {
         if let Some(k) = &self.key {
             rq = rq.header("x-api-key", k);
         }
-        let resp = rq.send().await.map_err(|e| GuardFailure::Unavailable(e.to_string()))?;
+        let unavailable = |e: &reqwest::Error| (GuardFailure::Unavailable(e.to_string()), if e.is_timeout() { "timeout" } else { "unavailable" });
+        let resp = rq.send().await.map_err(|e| unavailable(&e))?;
         if !resp.status().is_success() {
-            return Err(GuardFailure::Unavailable(format!("HTTP {}", resp.status())));
+            return Err((GuardFailure::Unavailable(format!("HTTP {}", resp.status())), "unavailable"));
         }
-        let v: serde_json::Value = resp.json().await.map_err(|_| GuardFailure::Unparseable)?;
+        let v: serde_json::Value = resp.json().await.map_err(|e| if e.is_timeout() { unavailable(&e) } else { (GuardFailure::Unparseable, "unparseable") })?;
         let text: String = v
             .get("content")
             .and_then(serde_json::Value::as_array)
@@ -122,6 +146,6 @@ impl Guard {
                     .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
                     .collect()
             });
-        parse_reply(&text)
+        parse_reply(&text).map_err(|f| (f, "unparseable"))
     }
 }

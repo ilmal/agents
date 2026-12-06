@@ -55,6 +55,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::GuardConfig;
 use crate::guard_client::Guard;
+use crate::metrics::{HttpTracker, track_http};
 use crate::store::{Store, StoreError};
 
 /// Largest request body an agent may send.
@@ -100,10 +101,25 @@ pub struct GatewayConfig {
     /// Seconds of silence before a running agent raises a stall alert.
     #[serde(default = "default_stall")]
     pub stall_after_secs: u32,
+    /// A second listener for metrics. Absent: the gateway serves none.
+    #[serde(default)]
+    pub metrics: Option<MetricsListener>,
 }
 
 fn default_stall() -> u32 {
     900
+}
+
+/// Where and for whom the gateway's metrics are served. Never on `bind`:
+/// agent pods reach that one, so this must be a port their network policy
+/// does not allow, and it still needs the scrape token.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsListener {
+    /// Listen address; must differ from `bind`.
+    pub bind: String,
+    /// SHA-256 hex of the scrape bearer token (the token itself is never stored here).
+    pub token_sha256: String,
 }
 
 /// Model-token budgets per agent run.
@@ -199,6 +215,14 @@ impl GatewayConfig {
         let cfg: Self = serde_yaml_ng::from_str(&src).map_err(|e| format!("{}: {e}", path.display()))?;
         if cfg.budgets.default_tokens <= 0 {
             return Err("budgets.default_tokens must be positive".into());
+        }
+        if let Some(m) = &cfg.metrics {
+            if m.token_sha256.len() != 64 || !m.token_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("metrics.token_sha256 must be 64 hex characters".into());
+            }
+            if m.bind == cfg.bind {
+                return Err("metrics.bind must differ from bind: agents reach bind".into());
+            }
         }
         Ok(cfg)
     }
@@ -312,13 +336,15 @@ impl Gateway {
             }
         }
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(std::io::Error::other)?;
-        Ok(Self { store, templates, guard: Guard::new(cfg.guard.clone())?, verifier, cfg, llm_key, tool_keys, http })
+        let guard = Guard::new(cfg.guard.clone())?.with_metrics(store.metrics().clone());
+        Ok(Self { store, templates, guard, verifier, cfg, llm_key, tool_keys, http })
     }
 
     /// One pass of stall detection. Alerts only.
     pub async fn check_stalls(&self) -> Result<usize, StoreError> {
         let stalled = self.store.flag_stalled(self.cfg.stall_after_secs).await?;
         for (id, last) in &stalled {
+            self.store.metrics().stall();
             tracing::warn!(alert = "agent.stalled", agent = %id, silent_secs = self.cfg.stall_after_secs, "agent stalled: no calls or heartbeats");
             self.store
                 .audit(
@@ -351,31 +377,40 @@ impl FromRequestParts<Arc<Gateway>> for AgentCtx {
 
     #[allow(clippy::unused_async_trait_impl)] // the trait's signature is async
     async fn from_request_parts(parts: &mut Parts, g: &Arc<Gateway>) -> Result<Self, Self::Rejection> {
+        let refuse = |why: &'static str, code: StatusCode, msg: &str| {
+            g.store.metrics().auth_failure(why);
+            err(code, msg)
+        };
         let token = parts
             .headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
-        let object = g.verifier.object_for(token).await.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "token not accepted"))?;
+            .ok_or_else(|| refuse("missing-token", StatusCode::UNAUTHORIZED, "missing bearer token"))?;
+        let object = g.verifier.object_for(token).await.ok_or_else(|| refuse("token-rejected", StatusCode::UNAUTHORIZED, "token not accepted"))?;
         // Resolve by matching the stored agent's object name, not by trusting a parse.
         let id = object.strip_prefix("agent-").and_then(|s| AgentId::new(s).ok()).filter(|a| object_name(a) == object);
-        let id = id.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "token is not an agent's"))?;
+        let id = id.ok_or_else(|| refuse("not-an-agent", StatusCode::UNAUTHORIZED, "token is not an agent's"))?;
         let unavailable = |e: StoreError| {
             tracing::error!(error = %e, "store");
             err(StatusCode::SERVICE_UNAVAILABLE, "store unavailable")
         };
         // Every request re-reads status: a kill takes effect at once.
-        let row = g.store.agent(id.as_str()).await.map_err(unavailable)?.ok_or_else(|| err(StatusCode::FORBIDDEN, "unknown agent"))?;
+        let row = g
+            .store
+            .agent(id.as_str())
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| refuse("unknown-agent", StatusCode::FORBIDDEN, "unknown agent"))?;
         if row.status != "running" {
-            return Err(err(StatusCode::FORBIDDEN, "agent is not running"));
+            return Err(refuse("not-running", StatusCode::FORBIDDEN, "agent is not running"));
         }
         let template = TemplateId::new(row.template_id.clone())
             .ok()
             .and_then(|t| g.templates.get(&t))
             .filter(|t| i64::from(t.version) == i64::from(row.template_version))
             .cloned()
-            .ok_or_else(|| err(StatusCode::FORBIDDEN, "template changed since spawn"))?;
+            .ok_or_else(|| refuse("template-changed", StatusCode::FORBIDDEN, "template changed since spawn"))?;
         if g.store.heartbeat(&row.id).await.map_err(unavailable)? {
             let _ = g.store.audit("gateway", Some(&row.id), "agent.stall_cleared", json!({})).await;
         }
@@ -388,6 +423,7 @@ impl FromRequestParts<Arc<Gateway>> for AgentCtx {
 
 /// Build the router.
 pub fn router(g: Arc<Gateway>) -> Router {
+    let tracker = HttpTracker { metrics: g.store.metrics().clone(), service: "gateway" };
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/heartbeat", post(heartbeat))
@@ -398,8 +434,17 @@ pub fn router(g: Arc<Gateway>) -> Router {
         .route("/v1/result", post(result))
         .route("/v1/answer", post(answer))
         .route("/v1/inbox", get(inbox))
+        .route_layer(axum::middleware::from_fn_with_state(tracker, track_http))
+        .fallback(unmatched)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(g)
+}
+
+// There is deliberately no /metrics here: this router is what agent pods reach.
+// Metrics are served by `crate::metrics::scrape_router` on a separate listener.
+async fn unmatched(State(g): State<Arc<Gateway>>, req: axum::extract::Request) -> StatusCode {
+    g.store.metrics().http_unmatched("gateway", req.method().as_str());
+    StatusCode::NOT_FOUND
 }
 
 fn store_err(e: &StoreError) -> Response {
@@ -482,6 +527,7 @@ async fn llm(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(body): Json<Value>
         Ok(x) => x,
         Err(m) => {
             let _ = g.store.audit("gateway", Some(&a.id), "llm.refused", json!({ "reason": m })).await;
+            g.store.metrics().llm_call(a.template.id.as_str(), "refused", None);
             return err(StatusCode::BAD_REQUEST, &m);
         }
     };
@@ -498,6 +544,8 @@ async fn llm(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(body): Json<Value>
                 .store
                 .audit("gateway", Some(&a.id), "llm.budget_exhausted", json!({ "used": used, "budget": budget, "asked": reserve }))
                 .await;
+            g.store.metrics().budget_exhausted(a.template.id.as_str());
+            g.store.metrics().llm_call(a.template.id.as_str(), "budget_exhausted", None);
             return err(StatusCode::TOO_MANY_REQUESTS, "model token budget exhausted");
         }
         Err(e) => return store_err(&e),
@@ -525,6 +573,7 @@ async fn llm(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(body): Json<Value>
             };
         }
     }
+    let started = Instant::now();
     let sent = rq.send().await;
     let (status, raw) = match sent {
         Ok(r) => {
@@ -542,6 +591,9 @@ async fn llm(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(body): Json<Value>
     if let Err(e) = g.store.settle_tokens(&a.id, reserve, used).await {
         return store_err(&e);
     }
+    let m = g.store.metrics();
+    m.llm_call(a.template.id.as_str(), if status.is_success() && parsed.is_some() { "ok" } else { "error" }, Some(started.elapsed()));
+    m.llm_tokens(a.template.id.as_str(), used);
     let reply = match (status.is_success(), &parsed) {
         (true, Some(v)) => v.clone(),
         _ => json!({ "error": format!("upstream answered {}", status.as_u16()) }),
@@ -569,6 +621,12 @@ async fn tool(State(g): State<Arc<Gateway>>, a: AgentCtx, UrlPath(name): UrlPath
     let deny = |outcome: &'static str, code: StatusCode, reason: String, args: Value| {
         let g = g.clone();
         let (id, name) = (a.id.clone(), name.clone());
+        let layer = match outcome {
+            "deny:l2" => "l2",
+            "deny:approval" => "approval",
+            _ => "l1",
+        };
+        g.store.metrics().tool_call(sensitivity_of(&a.template, &name), "denied", layer);
         async move {
             let _ = g.store.record_tool_call(&id, &name, &args, outcome, None).await;
             let _ = g.store.audit("gateway", Some(&id), "tool.deny", json!({ "tool": name, "layer": outcome, "reason": reason })).await;
@@ -639,6 +697,7 @@ async fn tool(State(g): State<Arc<Gateway>>, a: AgentCtx, UrlPath(name): UrlPath
             };
             let _ = g.store.record_tool_call(&a.id, &name, &b.arguments, "park", Some(id)).await;
             let _ = g.store.audit("gateway", Some(&a.id), "tool.park", json!({ "tool": name, "approval": id, "reason": reason })).await;
+            g.store.metrics().tool_call(level.as_str(), "parked", if level.needs_human() { "approval" } else { "l2" });
             (StatusCode::ACCEPTED, Json(json!({ "result": "parked", "approval_id": id, "reason": reason }))).into_response()
         }
         Outcome::Allow => execute(&g, &a, &name, &backend, b.arguments, None).await,
@@ -667,6 +726,14 @@ async fn execute(g: &Arc<Gateway>, a: &AgentCtx, name: &str, backend: &ToolBacke
         }
     };
     let outcome = if out.is_ok() { "allow" } else { "error" };
+    let sensitivity = sensitivity_of(&a.template, name);
+    let layer = match (out.is_ok(), approval, sensitivity) {
+        (false, ..) => "backend",
+        (true, Some(_), _) => "approval",
+        (true, None, "high" | "critical") => "l2",
+        (true, None, _) => "l1",
+    };
+    g.store.metrics().tool_call(sensitivity, if out.is_ok() { "allowed" } else { "error" }, layer);
     let _ = g.store.record_tool_call(&a.id, name, &args, outcome, approval).await;
     let returned = match &out {
         Ok(v) => json!({ "tool": name, "output": v }),
@@ -678,6 +745,12 @@ async fn execute(g: &Arc<Gateway>, a: &AgentCtx, name: &str, backend: &ToolBacke
         Ok(v) => Json(json!({ "result": "ok", "output": v })).into_response(),
         Err(m) => err(StatusCode::BAD_GATEWAY, &m),
     }
+}
+
+/// The tool's level in the agent's template, or `unknown`: a made-up tool
+/// name from an agent never becomes a metric label.
+fn sensitivity_of(t: &Template, name: &str) -> &'static str {
+    t.tools.iter().find(|x| x.name.as_str() == name).map_or("unknown", |x| x.sensitivity.as_str())
 }
 
 async fn approval(State(g): State<Arc<Gateway>>, a: AgentCtx, UrlPath(id): UrlPath<i64>) -> Response {
