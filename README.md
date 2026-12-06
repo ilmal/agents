@@ -79,7 +79,7 @@ flowchart LR
    is within the caller's scope, requested capabilities are grantable, code
    execution has a sandbox, the payload is bounded, callbacks are https to
    allowed hosts, rate and concurrency limits hold.
-3. **L2, semantic.** A judge from a different model family reads the request
+3. **L2, semantic.** A separate judge model reads the request
    and the caller's recent requests with a fixed, public prompt. Everything
    from the caller is passed as data. It answers allow, deny or escalate. If
    it is missing, slow or unparseable, the answer is **deny**.
@@ -347,11 +347,14 @@ a VPN-only reverse proxy for the same hostname that overwrites
 control-plane API and its tokens.
 
 The dashboard is live data. The browser never holds a credential: `agents-site`
-exposes a read-only proxy at `/api/*` that is operator-gated before anything
-else (a public peer gets 404), only forwards the read endpoints in
-`PROXY_PATHS`, and attaches a token it reads from `CONTROL_TOKEN_FILE`. That
-caller holds a read-only scope, so a compromised dashboard pod can read but
-never spawn, kill or approve. Write actions are not reachable from the page.
+proxies `/api/*`, operator-gated before anything else (a public peer gets
+404), forwarding only what is in `PROXY_PATHS` (reads) and `PROXY_POST`
+(spawn, kill, message, end — never approvals), and attaching a token it reads
+from `CONTROL_TOKEN_FILE`. That caller can read all, spawn low-tier templates
+and manage agents, but it cannot approve anything, and a write must carry a
+header a cross-site form cannot set, so another page cannot drive the proxy
+with a visitor's network position. Approving stays with `agentsctl` and the
+operator token.
 
 The pages in `site/` come from a design tool, with two local changes:
 `dashboard.html` reads `<meta name="agents-network">`, which the server
