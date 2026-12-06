@@ -11,19 +11,24 @@
 //!
 //! Interactive templates keep going after an answer: post it, wait for a
 //! follow-up from the person who started the agent (or their "end"), and run
-//! another turn with the whole conversation. 30 idle minutes end the session.
+//! another turn with the whole conversation.
+//!
+//! Runs are never cut short automatically. There is no step ceiling, no idle
+//! timeout and no budget kill: an exhausted token budget makes the runner wait
+//! and retry, and an idle session keeps waiting for a person. Ending a run is
+//! a person's decision (kill, or "end" on an interactive session).
 
 use std::fmt::Write as _;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-/// Most model turns before the runner gives up and reports.
-const MAX_STEPS: usize = 24;
 /// How often a parked call is polled.
 const APPROVAL_POLL: Duration = Duration::from_secs(10);
-/// An interactive session with no follow-up for this long ends itself.
-const IDLE_END: Duration = Duration::from_mins(30);
+/// How long to wait after the gateway reports an exhausted token budget.
+const BUDGET_PAUSE: Duration = Duration::from_mins(5);
+/// How often an idle session says in its log that it is still waiting.
+const IDLE_REPORT: Duration = Duration::from_mins(30);
 
 struct Gw {
     url: String,
@@ -165,11 +170,23 @@ async fn run_tool(gw: &Gw, name: &str, args: &Value) -> Result<Value, String> {
 }
 
 /// One turn: model and tools until the model gives a final answer.
+///
+/// No step ceiling: a run ends when the model answers, a person ends it, or
+/// the pod is killed. An exhausted budget pauses and retries rather than
+/// ending the run — ending it stays a person's decision.
 async fn turn(gw: &Gw, messages: &mut Vec<Value>) -> Result<Value, String> {
-    for step in 1..=MAX_STEPS {
+    let mut step = 0_usize;
+    loop {
+        step += 1;
+        let heartbeat = gw.post("/v1/heartbeat", &json!({})).await;
+        if let Err(e) = heartbeat {
+            eprintln!("heartbeat failed: {e}");
+        }
         let (s, reply) = gw.post("/v1/llm", &json!({ "messages": messages, "max_tokens": 1024 })).await?;
         if s == 429 {
-            return Ok(json!({ "status": "budget_exhausted", "steps": step }));
+            eprintln!("token budget exhausted at step {step}; waiting before trying again");
+            tokio::time::sleep(BUDGET_PAUSE).await;
+            continue;
         }
         if s != 200 {
             return Err(format!("model: gateway answered {s}: {reply}"));
@@ -193,7 +210,6 @@ async fn turn(gw: &Gw, messages: &mut Vec<Value>) -> Result<Value, String> {
         };
         messages.push(json!({ "role": "user", "content": next }));
     }
-    Ok(json!({ "status": "step_limit", "steps": MAX_STEPS }))
 }
 
 /// What a person sent an interactive session.
@@ -225,10 +241,13 @@ fn read_inbox(v: &Value, after: &mut i64) -> Option<Inbox> {
     (!texts.is_empty()).then(|| Inbox::FollowUp(texts.join("\n\n")))
 }
 
-/// Wait for a person, up to `IDLE_END`. `None`: end the session.
+/// Wait for a person, forever. `None`: the session was ended.
+///
+/// There is no idle timeout: a session without a follow-up keeps waiting and
+/// says so in its log periodically, because ending it is a person's decision.
 async fn wait_for_person(gw: &Gw, after: &mut i64) -> Result<Option<String>, String> {
-    let start = Instant::now();
-    while start.elapsed() < IDLE_END {
+    let mut last_report = std::time::Instant::now();
+    loop {
         let (s, v) = gw.get(&format!("/v1/inbox?after={after}&wait=25")).await?;
         if s != 200 {
             return Err(format!("inbox: gateway answered {s}"));
@@ -238,9 +257,11 @@ async fn wait_for_person(gw: &Gw, after: &mut i64) -> Result<Option<String>, Str
             Some(Inbox::FollowUp(t)) => return Ok(Some(t)),
             None => {}
         }
+        if last_report.elapsed() >= IDLE_REPORT {
+            eprintln!("still waiting for a follow-up (a person ends the session)");
+            last_report = std::time::Instant::now();
+        }
     }
-    eprintln!("no follow-up for {} minutes; ending the session", IDLE_END.as_secs() / 60);
-    Ok(None)
 }
 
 async fn run(gw: &Gw) -> Result<Value, String> {
