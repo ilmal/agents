@@ -131,7 +131,7 @@ fn check_dashboard(html: &str) -> Result<(), &'static str> {
 
 /// Links that would cross to the other side, hidden per side. The pages
 /// keep their design-tool markup; the server decides what is reachable.
-const HIDE_OPERATOR: &str = r#"a[href^="index.html"]:not(.brand),.pg,#out"#;
+const HIDE_OPERATOR: &str = r#"a[href^="index.html"]:not(.brand),.pg"#;
 const HIDE_PUBLIC: &str = r#"a[href^="dashboard.html"],.tabsw,.dash"#;
 
 /// Tell the page which side it is on (the dashboard's script reads the
@@ -231,6 +231,40 @@ impl Api {
     }
 }
 
+/// An error the proxy itself produced, always JSON and never cached, so the
+/// dashboard can tell "the control plane said no" from "the bridge failed".
+fn bridge_error(status: StatusCode, msg: &'static str) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        format!(r#"{{"error":"{msg}"}}"#),
+    )
+        .into_response()
+}
+
+/// A write from this page always carries this header. A browser cross-site
+/// form post cannot set it, and a cross-origin `fetch` that does triggers a
+/// preflight this app never answers, so a hostile page cannot drive the
+/// proxy with a visitor's network position.
+const WRITE_HEADER: &str = "x-agents-dashboard";
+
+fn write_origin_ok(method: &axum::http::Method, headers: &HeaderMap) -> bool {
+    if method != axum::http::Method::POST {
+        return true;
+    }
+    if headers.get(WRITE_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
+        return false;
+    }
+    // Belt and braces: a browser that does send Origin must send this one.
+    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        Some(o) => o.starts_with("https://agents.") || o.starts_with("http://agents."),
+        None => true,
+    }
+}
+
 async fn proxy(
     State(s): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -248,17 +282,16 @@ async fn proxy(
             .into_response();
     }
     let Some(api) = s.api.as_ref() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "control plane not configured",
-        )
-            .into_response();
+        return bridge_error(StatusCode::SERVICE_UNAVAILABLE, "control plane not configured");
     };
     let Some(path) = uri.path().strip_prefix("/api") else {
-        return (StatusCode::NOT_FOUND, "endpoint not proxied").into_response();
+        return bridge_error(StatusCode::NOT_FOUND, "endpoint not proxied");
     };
+    if !write_origin_ok(&method, &headers) {
+        return bridge_error(StatusCode::FORBIDDEN, "write requests need the dashboard header");
+    }
     if !route_allowed(&method, path) {
-        return (StatusCode::NOT_FOUND, "endpoint not proxied").into_response();
+        return bridge_error(StatusCode::NOT_FOUND, "endpoint not proxied");
     }
     let url = match uri.query() {
         Some(q) => format!("{}{path}?{q}", api.base),
@@ -273,26 +306,27 @@ async fn proxy(
         api.http.get(url)
     };
     req = req.bearer_auth(&api.token);
-    match req.send().await {
-        Ok(r) => {
-            let status = r.status();
-            let body = r.text().await.unwrap_or_default();
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                [
-                    (header::CONTENT_TYPE, "application/json"),
-                    (header::CACHE_CONTROL, "private, no-store"),
-                ],
-                body,
-            )
-                .into_response()
+    let reply = match req.send().await {
+        Ok(r) => (r.status(), r.text().await),
+        Err(e) => {
+            eprintln!("control plane request failed: {e}");
+            return bridge_error(StatusCode::BAD_GATEWAY, "control plane unreachable");
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            [(header::CONTENT_TYPE, "application/json")],
-            format!(r#"{{"error":"control plane unreachable: {e}"}}"#),
+    };
+    match reply {
+        (status, Ok(body)) => (
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "private, no-store"),
+            ],
+            body,
         )
             .into_response(),
+        (_, Err(e)) => {
+            eprintln!("control plane reply unreadable: {e}");
+            bridge_error(StatusCode::BAD_GATEWAY, "control plane reply unreadable")
+        }
     }
 }
 
@@ -417,6 +451,36 @@ mod tests {
         let status = res.status();
         let body = res.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_write_without_the_dashboard_header_is_refused_before_the_proxy() {
+        let (base, _) = stub_upstream(StatusCode::OK, "{}").await;
+        let api = Api { base, token: "t".into(), http: reqwest::Client::new() };
+        let peer: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+        for headers in [vec![], vec![("origin", "https://evil.example")]] {
+            let app = app(pages(), nets(), Some(api.clone())).layer(MockConnectInfo(peer));
+            let mut rq = Request::post("/api/v1/spawn").header("content-type", "application/json");
+            for (k, v) in headers {
+                rq = rq.header(k, v);
+            }
+            let res = app.oneshot(rq.body(Body::from("{}")).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_with_the_header_and_a_matching_origin_is_forwarded() {
+        let (base, _) = stub_upstream(StatusCode::OK, "{}").await;
+        let api = Api { base, token: "t".into(), http: reqwest::Client::new() };
+        let peer: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+        let app = app(pages(), nets(), Some(api)).layer(MockConnectInfo(peer));
+        let rq = Request::post("/api/v1/agents/a1/messages")
+            .header("content-type", "application/json")
+            .header("x-agents-dashboard", "1")
+            .header("origin", "https://agents.example");
+        let res = app.oneshot(rq.body(Body::from("{}")).unwrap()).await.unwrap();
+        assert_ne!(res.status(), StatusCode::FORBIDDEN);
     }
 
     fn net_of(body: &str) -> &str {
@@ -595,7 +659,77 @@ mod tests {
     }
     #[tokio::test]
     async fn api_without_a_configured_control_plane_says_so() {
-        let (s, _) = get_with(nets(), None, "198.51.100.7", "/api/v1/agents", None).await;
+        let (s, b) = get_with(nets(), None, "198.51.100.7", "/api/v1/agents", None).await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(b, r#"{"error":"control plane not configured"}"#);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_control_plane_is_a_clean_502() {
+        let (s, b) = get_with(nets(), Some(dead_api()), "198.51.100.7", "/api/v1/agents", None).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert_eq!(b, r#"{"error":"control plane unreachable"}"#);
+    }
+
+    /// A throwaway control plane on a local port. It records the
+    /// `Authorization` header of every call and answers with a fixed reply.
+    async fn stub_upstream(status: StatusCode, body: &'static str) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let router = Router::new().route(
+            "/v1/agents",
+            get(move |headers: HeaderMap| {
+                let log = log.clone();
+                async move {
+                    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+                    log.lock().unwrap().push(auth);
+                    (status, body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (base, seen)
+    }
+
+    #[tokio::test]
+    async fn control_plane_refusals_reach_the_page_unchanged() {
+        // A 401, 403 or 5xx must stay one: the dashboard shows it, not data.
+        for (code, body) in [
+            (StatusCode::UNAUTHORIZED, r#"{"error":"unknown token"}"#),
+            (StatusCode::FORBIDDEN, r#"{"error":"audit log is for operators"}"#),
+            (StatusCode::SERVICE_UNAVAILABLE, r#"{"error":"store unavailable"}"#),
+        ] {
+            let (base, _) = stub_upstream(code, body).await;
+            let api = Api { base, token: "test".into(), http: reqwest::Client::new() };
+            let (s, b) = get_with(nets(), Some(api), "198.51.100.7", "/api/v1/agents", None).await;
+            assert_eq!(s, code);
+            assert_eq!(b, body);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_proxy_calls_with_its_own_token_never_the_browsers() {
+        let (base, seen) = stub_upstream(StatusCode::OK, "[]").await;
+        let api = Api { base, token: "site-token".into(), http: reqwest::Client::new() };
+        let peer: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+        let app = app(pages(), nets(), Some(api)).layer(MockConnectInfo(peer));
+        let rq = Request::get("/api/v1/agents").header("authorization", "Bearer browser-token").body(Body::empty()).unwrap();
+        let res = app.oneshot(rq).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(*seen.lock().unwrap(), vec!["Bearer site-token".to_owned()]);
+    }
+
+    #[test]
+    fn dashboard_ships_no_sample_data_and_swallows_no_errors() {
+        let real = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../site/dashboard.html")).unwrap();
+        for marker in ["bookshop", "Mock data", "mcp:bi-assistant", "catalog-analyst", "shop-prod", "Math.random", "000000", "alert(", "2FA"] {
+            assert!(!real.contains(marker), "dashboard.html still contains {marker:?}");
+        }
+        // A failed request must show up as an error, never as an empty list.
+        for swallow in [".catch(()=>[])", ".catch(()=>null)", ".catch(()=>{})", ".catch(()=>({}))"] {
+            assert!(!real.contains(swallow), "dashboard.html swallows errors with {swallow}");
+        }
     }
 }

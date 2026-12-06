@@ -234,6 +234,11 @@ async fn decide(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<i64
 struct AuditQuery {
     #[serde(default = "minus_one")]
     after: i64,
+    /// Newest-first tail: return rows with `seq` below this (or the newest
+    /// page when absent), oldest first. Used by the dashboard, which cannot
+    /// start from seq 0 once the log is longer than one page.
+    #[serde(default)]
+    before: Option<i64>,
     #[serde(default = "page")]
     limit: i64,
 }
@@ -248,7 +253,13 @@ async fn audit_page(State(s): State<AppState>, Caller(c): Caller, Query(q): Quer
     if !Orchestrator::sees_all(&c) {
         return OrchestratorError::Forbidden("audit log is for operators").into_response();
     }
-    match s.orch.store.audit_page(q.after, q.limit.clamp(1, 1000), None).await {
+    let limit = q.limit.clamp(1, 1000);
+    let result = if q.before.is_some() || q.after < 0 {
+        s.orch.store.audit_tail(q.before, limit).await
+    } else {
+        s.orch.store.audit_page(q.after, limit, None).await
+    };
+    match result {
         Ok(v) => Json(v).into_response(),
         Err(e) => OrchestratorError::from(e).into_response(),
     }

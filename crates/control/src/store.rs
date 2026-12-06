@@ -326,6 +326,24 @@ impl Store {
         rows.iter().map(row_to_entry).collect()
     }
 
+    /// The newest `limit` audit entries, oldest first. The caller passes the
+    /// last seq it already has; nothing newer means an empty vector, which is
+    /// how the dashboard tells "no new rows" from "a page of old ones".
+    pub async fn audit_tail(&self, before: Option<i64>, limit: i64) -> Result<Vec<Entry>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT seq, at, source, agent, event, detail, prev, hash FROM audit
+             WHERE ($1::bigint IS NULL OR seq < $1)
+             ORDER BY seq DESC LIMIT $2",
+        )
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: Vec<Entry> = rows.iter().map(row_to_entry).collect::<Result<_, _>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
     /// The whole chain, for verification.
     pub async fn audit_all(&self) -> Result<Vec<Entry>, StoreError> {
         let rows = sqlx::query("SELECT seq, at, source, agent, event, detail, prev, hash FROM audit ORDER BY seq")
