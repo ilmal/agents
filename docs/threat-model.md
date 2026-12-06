@@ -342,40 +342,68 @@ with root on the box.
 
 **Protecting:** everything in §1–§7, from a second, machine-driven way in.
 
-**Status:** not built. This section exists so the shape is decided before any
-code does, because it is the one door that lets *other software* spawn agents.
+**Status:** built (`crates/mcp`, binary `agents-mcp`). It is the one door that
+lets *other software* spawn agents, so the shape below was decided before the
+code, and the tests pin each line of it.
 
 **Attacker:** an MCP client with a stolen token; an MCP client that a third
 party has talked into making a request; the peer agent itself, if its context
 is poisoned.
 
-**What the door must do, when built:**
+**What the door does:**
 
-- **VPN only, and by network, not by convention.** The server binds the tailnet
-  address only (`100.64.0.3`, never `0.0.0.0`), and a NetworkPolicy admits only
-  the tailnet range — the same two-layer shape the dashboard already uses
-  (tailnet-only nginx vhost plus an operator CIDR check in the app). It is
-  never published through the Cloudflare tunnel that serves the landing page,
-  and it never runs in `agents-web`. Being internet-facing is what makes the
-  dashboard's token worth limiting; an MCP door with spawn rights must not be
-  reachable by anything that is not already on the VPN. The check lives in the
-  server, not in a deploy note someone can forget.
-- **Its own caller per integration,** like `mcp:demo` today: its own token, its
-  own template allowlist, its own tier ceiling and rate limit. A token per
-  client, never one shared token for "MCP".
+- **VPN only, and by network, not by convention.** Three layers, the same shape
+  the dashboard uses. The reverse proxy in front listens on the tailnet address
+  only (never `0.0.0.0`) and overwrites `X-Forwarded-For`; a NetworkPolicy admits
+  ingress only from that proxy's host and egress only to the control plane and
+  DNS; and the server itself refuses, before it reads any body, a peer outside
+  `MCP_ALLOWED_NETWORKS` (`X-Forwarded-For` is believed only from
+  `TRUSTED_PROXIES`, rightmost entry), answering an empty 404. Unset means
+  nobody. A pod cannot bind a node's tailnet address, so that bind is the
+  proxy's, not the pod's. The door is never published through the Cloudflare
+  tunnel that serves the landing page and never runs in `agents-web`. The check
+  lives in the server, not in a deploy note someone can forget.
+- **Its own caller per integration,** like `mcp:demo`: its own token, its own
+  template allowlist, its own tier ceiling and rate limit. A token per client,
+  never one shared token for "MCP".
+- **Pass-through identity.** The client's bearer token is forwarded to the
+  control API unchanged and the door holds no credential, so it can never do
+  more than the caller's own token. Control alone decides identity, scopes,
+  templates, tier and rate.
 - **The same two gates as every other spawn.** MCP is a door, not a short cut:
-  L1 and the L2 judge still run, and the judge still cannot be bypassed.
-- **No scope escalation through the door.** An MCP token can only ever be
-  `spawn:tier<=N`; `spawn:*` stays refused for MCP callers by construction.
-- **Read only what it started,** plus whatever `read:all`/`manage:all` a person
-  has explicitly granted. An integration does not get to enumerate everyone
-  else's agents by default.
+  L1 and the L2 judge still run, and the judge still cannot be bypassed. A
+  denied or parked spawn is returned as an error result with control's
+  decision and reasons as written.
+- **No scope escalation through the door.** Control refuses to load an MCP
+  caller (any `mcp:` id, or kind `mcp`) that holds `spawn:*`, `approve:*` or
+  `manage:all`, so an MCP token is `spawn:tier<=N` plus its own `kill:own` and
+  `read:agents`.
+- **Read only what it started.** `GET /v1/agents` returns only the agents the
+  calling token started, and other agents are invisible by id. `read:all` and
+  `manage:all` do not widen that for an MCP caller: the first is ignored for
+  them, the second is refused at load.
+- **Six tools, six routes, nothing else.** `list_templates`, `spawn_agent`,
+  `get_agent`, `list_agents`, `get_result`, `kill_agent`; each is one control
+  route with arguments checked against control's own types, unknown fields
+  refused, and ids restricted to lowercase labels so a path cannot be steered.
+  Approvals, the audit log, transcripts, follow-up messages and end requests
+  are not tools and are refused if asked for. A browser `Origin` is refused
+  unless configured.
 
-**Residual risk:** the MCP tool surface itself is attack surface. Every tool it
-exposes has to be one of the existing authenticated routes, with argument-level
-checks, not a generic "call any endpoint" passthrough. And a peer agent driving
-it is still an agent: its requests are data, judged by L2, not instructions
-trusted because they arrived over MCP.
+**Residual risk:** the tool surface itself is attack surface; it is small and
+fixed, but a tool added later widens it, which is why the test pins the exact
+list. A stolen MCP token works from anywhere on the VPN until it is rotated:
+the door cannot tell it from the real client, so the bounds are control's (the
+token's scopes, template allowlist, rate, L1 and L2). Reads are not rate
+limited. Whatever an agent wrote reaches the client's model as tool output; the
+door labels it as data but cannot make a client treat it that way, so
+prompt injection through a result is the client's risk to manage, and a peer
+agent driving the door is still an agent whose requests L2 judges rather than
+trusts. The in-app network check believes `X-Forwarded-For` from
+`TRUSTED_PROXIES`; the dashboard once had that range widened until any pod
+could forge the header, so the range must be the proxy's own address and the
+NetworkPolicy must admit only that proxy. Tokens cross the reverse-proxy hop to
+the pod in plaintext inside the node, as the dashboard's do.
 
 ---
 
