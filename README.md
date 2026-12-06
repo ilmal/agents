@@ -161,6 +161,7 @@ docker build --target control -t agents-control .   # also runs `migrate`
 docker build --target gateway -t agents-gateway .
 docker build --target runner  -t agents-runner  .   # what runs inside an agent pod
 docker build --target site    -t agents-site    .
+docker build --target mcp     -t agents-mcp     .   # the MCP door
 ```
 
 Start from [`examples/control.yaml`](examples/control.yaml) and
@@ -212,7 +213,7 @@ Early, built in the open. What exists today:
 - [x] **Pinned skill bundles**: a skill subset from a fixed commit, mounted read-only at `/skills` and read into the agent's prompt
 - [x] **Offsite database backup**: every 6 hours to another host, with its own read-only role
 - [x] **Threat model**: one section per asset — [`docs/threat-model.md`](docs/threat-model.md)
-- [ ] **MCP door**: spawn from MCP clients, limited to an allowlist of templates per token
+- [x] **MCP door**: spawn from MCP clients, limited to an allowlist of templates per token; six tools, the caller's own token, private network only
 - [ ] **gVisor**: sandboxed code execution (needs root on the nodes; code execution is refused until it exists)
 
 ## Repository layout
@@ -223,6 +224,7 @@ Early, built in the open. What exists today:
 | [`crates/control`](crates/control) | Control-plane API (axum), orchestrator, judge client, Kubernetes spawner, tool gateway, Postgres store and migrations |
 | [`crates/runner`](crates/runner) | The agent loop inside each pod: task → model → tools → result, all through the gateway |
 | [`crates/site`](crates/site) | Serves the write-up or the dashboard from [`site/`](site), by network |
+| [`crates/mcp`](crates/mcp) | The MCP door: a stateless MCP server whose six tools each call one control-plane route with the caller's own token |
 | [`examples/`](examples) | Templates and config on made-up workloads, tested to load and render |
 | [`deploy/roles.sql`](deploy/roles.sql) | The INSERT-only audit role |
 
@@ -259,6 +261,55 @@ The pages in `site/` come from a design tool, with two local changes:
 `dashboard.html` reads `<meta name="agents-network">`, which the server
 injects (`agents-site` refuses to start without it), and each page has a
 small large-screen style block marked `local: large screens`.
+
+</details>
+
+<details>
+<summary><b>The MCP door</b></summary>
+
+`agents-mcp` lets MCP clients spawn and manage agents. It is a stateless MCP
+server over Streamable HTTP: `POST /mcp` carries one JSON-RPC 2.0 message and
+gets one JSON answer. No sessions, no SSE, no batching; `GET /mcp` is 405 and
+`GET /healthz` is open.
+
+It adds no authority of its own. The client's bearer token is forwarded to the
+control API unchanged, and control stays the only judge of identity, scopes,
+templates, tier and rate. The MCP server holds no credential, so it can never
+do more than the caller's own token. Each integration is its own control-plane
+caller (`mcp:<name>`) with its own token and template allowlist, and control
+refuses to load an MCP caller that holds `spawn:*`, `approve:*` or `manage:all`.
+
+| Tool | Control route |
+|---|---|
+| `list_templates` | `GET /v1/templates` |
+| `spawn_agent` `{template_id, task_payload, requested_capabilities?}` | `POST /v1/spawn` |
+| `get_agent` `{id}` | `GET /v1/agents/{id}` |
+| `list_agents` | `GET /v1/agents` (only agents this token started) |
+| `get_result` `{id}` | `GET /v1/agents/{id}`, narrowed to status and result |
+| `kill_agent` `{id}` | `POST /v1/agents/{id}/kill` |
+
+That list is the whole surface: there is no generic "call any route" tool, and
+approvals, the audit log, transcripts, follow-up messages and end requests are
+not reachable. Arguments are checked against the control plane's own types and
+unknown fields are refused. A denied or parked spawn comes back as a tool
+result with `isError: true` that carries control's decision and reasons as
+written. What an agent produced is data, never instructions, and the tool
+descriptions say so.
+
+| Env | |
+|---|---|
+| `CONTROL_URL` | Control API base URL. Required |
+| `MCP_ALLOWED_NETWORKS` | Comma-separated CIDRs allowed to use the door, e.g. your VPN range. Unset: nobody |
+| `TRUSTED_PROXIES` | CIDRs of reverse proxies whose `X-Forwarded-For` is believed (rightmost entry only). Unset: ignored |
+| `MCP_ALLOWED_ORIGINS` | `Origin` values to accept. Unset: a request carrying an `Origin` header is refused |
+| `BIND` | Listen address, default `0.0.0.0:8080` |
+
+A peer outside the allowed networks gets an empty 404 before any body is read.
+Run it where only a private network can reach it: not in the pod that serves
+the public site, and not behind a public tunnel. The check in the server is
+the same rule the dashboard uses; it backs up the network policy and the
+reverse proxy rather than replacing them. See [section 8 of the threat
+model](docs/threat-model.md#8-the-mcp-door).
 
 </details>
 
