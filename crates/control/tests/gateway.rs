@@ -2,12 +2,15 @@
 //! Needs `AGENTS_TEST_PG` like `flow.rs`; skipped when unset (never in CI).
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic, clippy::indexing_slicing, missing_docs)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use agents_control::config::{CallerConfig, GuardConfig};
 use agents_control::gateway::{Budgets, Gateway, GatewayConfig, LlmConfig, ToolBackend, Verifier, router};
 use agents_control::guard_client::Guard;
+use agents_control::metrics::scrape_router;
 use agents_control::orchestrator::{Orchestrator, SpawnResult};
 use agents_control::spawner::Spawner;
 use agents_control::store::Store;
@@ -173,6 +176,7 @@ async fn world_with(budget: i64, interactive: bool) -> Option<World> {
         budgets: Budgets { default_tokens: budget, per_template: BTreeMap::new() },
         tools: [(tool("echo"), ToolBackend::Echo), (tool("lookup"), ToolBackend::Echo), (tool("pay"), ToolBackend::Echo)].into(),
         stall_after_secs: 60,
+        metrics: None,
     };
     let key = std::env::temp_dir().join(format!("gw-key-{name}"));
     std::fs::write(&key, "UPSTREAM-KEY\n").unwrap();
@@ -431,4 +435,125 @@ async fn a_one_shot_agent_has_no_inbox_and_takes_no_follow_ups() {
     assert_eq!(call(&w.app, Some("agent-token"), "/v1/answer", Some(json!({"answer": 1}))).await.0, StatusCode::CONFLICT);
     assert!(w.orch.post_message(&w.op, &w.agent, "hi").await.is_err());
     assert!(w.orch.request_end(&w.op, &w.agent).await.is_err());
+}
+
+const TOOL_CALLS: &str = "agents_gateway_tool_calls_total";
+
+#[tokio::test]
+#[allow(clippy::many_single_char_names)] // w = world, m = metrics, c = counter, s/v = status/body
+async fn gateway_metrics_count_by_sensitivity_and_outcome_without_naming_anyone() {
+    let Some(w) = world(200).await else { return };
+    let m = w.gw.store.metrics().clone();
+    let c = |name: &str, labels: &[&str]| m.registry().counter_value(name, labels);
+
+    // Turned away at the door, three different ways.
+    assert_eq!(call(&w.app, None, "/v1/heartbeat", Some(json!({}))).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&w.app, Some("nope"), "/v1/heartbeat", Some(json!({}))).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&w.app, Some("stranger"), "/v1/heartbeat", Some(json!({}))).await.0, StatusCode::UNAUTHORIZED);
+    for why in ["missing-token", "token-rejected", "not-an-agent"] {
+        assert_eq!(c("agents_gateway_auth_failures_total", &[why]), 1, "{why}");
+    }
+
+    // Tools: allowed at L1, refused at L1 three ways, allowed at L2, refused by the judge.
+    assert_eq!(tool_call(&w, "echo", json!({"text": "hi"})).await.0, StatusCode::OK);
+    assert_eq!(tool_call(&w, "shell", json!({})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(tool_call(&w, "orphan", json!({})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(tool_call(&w, "echo", json!("not an object")).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(tool_call(&w, "lookup", json!({"id": 1})).await.0, StatusCode::OK);
+    *w.fakes.verdict.lock().unwrap() = "deny".into();
+    assert_eq!(tool_call(&w, "lookup", json!({"id": 2})).await.0, StatusCode::FORBIDDEN);
+    *w.fakes.verdict.lock().unwrap() = "allow".into();
+    assert_eq!(c(TOOL_CALLS, &["low", "allowed", "l1"]), 1);
+    assert_eq!(c(TOOL_CALLS, &["unknown", "denied", "l1"]), 1, "a tool the template lacks is `unknown`, never its name");
+    assert_eq!(c(TOOL_CALLS, &["low", "denied", "l1"]), 2);
+    assert_eq!(c(TOOL_CALLS, &["high", "allowed", "l2"]), 1);
+    assert_eq!(c(TOOL_CALLS, &["high", "denied", "l2"]), 1);
+    assert_eq!(c("agents_guard_verdicts_total", &["tool", "allow"]), 1);
+    assert_eq!(c("agents_guard_verdicts_total", &["tool", "deny"]), 1);
+    assert_eq!(m.registry().histogram_count("agents_guard_seconds", &["tool"]), 2);
+
+    // A critical call: parked for a person, refused while undecided, allowed once with the approval.
+    let args = json!({"amount": 12, "to": "acct-1"});
+    let (s, v) = tool_call(&w, "pay", args.clone()).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let id = v["approval_id"].as_i64().unwrap();
+    assert_eq!(c(TOOL_CALLS, &["critical", "parked", "approval"]), 1);
+    let use_it = || call(&w.app, Some("agent-token"), "/v1/tools/pay", Some(json!({ "arguments": args.clone(), "approval_id": id })));
+    assert_eq!(use_it().await.0, StatusCode::FORBIDDEN);
+    assert_eq!(c(TOOL_CALLS, &["critical", "denied", "approval"]), 1);
+    w.orch.decide(&w.op, id, true).await.unwrap();
+    assert_eq!(use_it().await.0, StatusCode::OK);
+    assert_eq!(c(TOOL_CALLS, &["critical", "allowed", "approval"]), 1);
+
+    // Model calls: two succeed, a malformed one is refused, the third real one hits the budget.
+    let ask = || call(&w.app, Some("agent-token"), "/v1/llm", Some(json!({"messages": [{"role": "user", "content": "hi"}]})));
+    assert_eq!(ask().await.0, StatusCode::OK);
+    assert_eq!(ask().await.0, StatusCode::OK);
+    assert_eq!(call(&w.app, Some("agent-token"), "/v1/llm", Some(json!({"messages": [], "client_id": "x"}))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(ask().await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(c("agents_gateway_llm_calls_total", &["worker", "ok"]), 2);
+    assert_eq!(c("agents_gateway_llm_calls_total", &["worker", "refused"]), 1);
+    assert_eq!(c("agents_gateway_llm_calls_total", &["worker", "budget_exhausted"]), 1);
+    assert_eq!(c("agents_gateway_budget_exhausted_total", &["worker"]), 1);
+    assert_eq!(c("agents_gateway_llm_tokens_total", &["worker"]), 100, "the fake upstream reports 50 tokens a call");
+    assert_eq!(m.registry().histogram_count("agents_gateway_llm_seconds", &["ok"]), 2);
+
+    // Stall alerts count, and a kill shows up as refusals of a no-longer-running agent.
+    let owner = sqlx::PgPool::connect(&w.db_url).await.unwrap();
+    sqlx::query("UPDATE agents SET last_heartbeat = now() - interval '2 hours'").execute(&owner).await.unwrap();
+    assert_eq!(w.gw.check_stalls().await.unwrap(), 1);
+    assert_eq!(c("agents_stalls_total", &[]), 1);
+    w.orch.kill(&w.op, &w.agent).await.unwrap();
+    assert_eq!(call(&w.app, Some("agent-token"), "/v1/heartbeat", Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(c("agents_gateway_auth_failures_total", &["not-running"]), 1);
+
+    // The exposition is valid, keyed by route template, and names no agent, tool or argument.
+    let text = m.render();
+    let samples = common::validate(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let tools_ok = [("service", "gateway"), ("method", "POST"), ("route", "/v1/tools/{name}"), ("status", "200")];
+    assert_eq!(common::value(&samples, "agents_http_requests_total", &tools_ok), 3.0);
+    for leak in [w.agent.as_str(), "agent-token", "stranger", "shell", "orphan", "lookup", "acct-1", "what is 2+2", "UPSTREAM-KEY"] {
+        assert!(!text.contains(leak), "metrics must not contain {leak:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_cannot_read_gateway_metrics_on_any_door() {
+    let Some(w) = world(10_000).await else { return };
+    w.gw.store.metrics().tool_call("low", "allowed", "l1");
+    let scrape_token = "operator-scrape-token";
+    let scraper = scrape_router(w.gw.store.metrics().clone(), &hex::encode(Sha256::digest(scrape_token.as_bytes())));
+
+    // The router agents reach has no metrics route at all, whatever they present.
+    for path in ["/metrics", "/metrics/", "/v1/metrics", "/debug/metrics"] {
+        for token in [None, Some("agent-token"), Some(scrape_token)] {
+            for method in ["GET", "POST"] {
+                let mut b = Request::builder().method(method).uri(path);
+                if let Some(t) = token {
+                    b = b.header("authorization", format!("Bearer {t}"));
+                }
+                let r = w.app.clone().oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(r.status(), StatusCode::NOT_FOUND, "{method} {path} {token:?}");
+                let body = r.into_body().collect().await.unwrap().to_bytes();
+                assert!(!String::from_utf8_lossy(&body).contains("agents_"));
+            }
+        }
+    }
+
+    // On the scrape listener an agent's projected token is just a wrong token.
+    let get = |token: Option<&str>| {
+        let mut b = Request::get("/metrics");
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        scraper.clone().oneshot(b.body(Body::empty()).unwrap())
+    };
+    assert_eq!(get(Some("agent-token")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get(None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let ok = get(Some(scrape_token)).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let text = String::from_utf8(ok.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    common::validate(&text).unwrap();
+    // The same agent token still works where it should: the gateway proper.
+    assert_eq!(call(&w.app, Some("agent-token"), "/v1/heartbeat", Some(json!({}))).await.0, StatusCode::OK);
 }

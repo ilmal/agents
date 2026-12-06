@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::{CallerConfig, Config};
+use crate::metrics::{exposition, track_http, HttpTracker};
 use crate::orchestrator::{Orchestrator, OrchestratorError};
 
 /// App state.
@@ -70,8 +71,10 @@ impl IntoResponse for OrchestratorError {
 
 /// Build the router.
 pub fn router(state: AppState) -> Router {
+    let tracker = HttpTracker { metrics: state.orch.store.metrics().clone(), service: "control" };
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/metrics", get(metrics))
         .route("/v1/templates", get(templates))
         .route("/v1/spawn", post(spawn))
         .route("/v1/agents", get(agents))
@@ -83,7 +86,36 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/approvals/{id}", post(decide))
         .route("/v1/audit", get(audit_page))
         .route("/v1/audit/verify", get(audit_verify))
+        .route_layer(axum::middleware::from_fn_with_state(tracker, track_http))
+        .fallback(unmatched)
         .with_state(state)
+}
+
+async fn unmatched(State(s): State<AppState>, req: axum::extract::Request) -> StatusCode {
+    s.orch.store.metrics().http_unmatched("control", req.method().as_str());
+    StatusCode::NOT_FOUND
+}
+
+/// Whether a caller may read the metrics: `read:all`, and never an MCP caller.
+#[must_use]
+pub fn may_scrape(c: &CallerConfig) -> bool {
+    c.kind != CallerKind::Mcp && c.scopes.contains(&agents_core::model::Scope::ReadAll)
+}
+
+/// Prometheus scrape: the in-process counters plus what the database says now.
+async fn metrics(State(s): State<AppState>, Caller(c): Caller) -> Response {
+    if !may_scrape(&c) {
+        return OrchestratorError::Forbidden("metrics need read:all").into_response();
+    }
+    let m = s.orch.store.metrics();
+    match s.orch.store.metrics_snapshot().await {
+        Ok(snap) => m.apply_snapshot(&snap),
+        Err(e) => {
+            tracing::warn!(error = %e, "metrics snapshot");
+            m.store_down();
+        }
+    }
+    exposition(m.render())
 }
 
 async fn templates(State(s): State<AppState>, Caller(c): Caller) -> Response {
@@ -272,7 +304,9 @@ async fn audit_verify(State(s): State<AppState>, Caller(c): Caller) -> Response 
     match s.orch.store.audit_all().await {
         Ok(v) => {
             let head = v.last().map(|e| e.hash.clone());
-            match audit::verify(&v) {
+            let verdict = audit::verify(&v);
+            s.orch.store.metrics().audit_verified(verdict.is_ok(), v.len());
+            match verdict {
                 Ok(()) => Json(json!({ "ok": true, "entries": v.len(), "head": head })).into_response(),
                 Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
             }

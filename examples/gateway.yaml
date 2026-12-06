@@ -7,6 +7,13 @@ agent_namespace: agents-exec
 token_audience: tool-gateway            # matches render.token_audience in control.yaml
 stall_after_secs: 900                   # alert after 15 quiet minutes; never stops the agent
 
+# A second listener for the metrics. It must be a port agent pods cannot
+# reach: the Service on 8080 is their only door. The value is the SHA-256 hex
+# of the scrape token; the token itself belongs in a secret.
+metrics:
+  bind: 0.0.0.0:9091
+  token_sha256: 0000000000000000000000000000000000000000000000000000000000000000
+
 guard:
   url: http://judge.example.svc:8080/v1/messages
   model: judge-model-from-a-different-family
