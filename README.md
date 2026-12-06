@@ -214,7 +214,9 @@ Early, built in the open. What exists today:
 - [x] **Offsite database backup**: every 6 hours to another host, with its own read-only role
 - [x] **Threat model**: one section per asset — [`docs/threat-model.md`](docs/threat-model.md)
 - [x] **MCP door**: spawn from MCP clients, limited to an allowlist of templates per token; six tools, the caller's own token, private network only
-- [ ] **gVisor**: sandboxed code execution (needs root on the nodes; code execution is refused until it exists)
+- [x] **gVisor**: sandboxed code execution, installed on both main nodes, with a probe battery comparing what code can see and do under the sandbox and under plain `runc`
+- [x] **Web fetcher**: one secret-free pod with internet access; a GET-only address-checked fetch and a search adapter, and a research template that uses them through the gateway
+- [ ] **Real non-research templates**: a repo-fixing agent and a mailbox-drafting agent; they need credentials the gateway does not hold yet
 
 ## Repository layout
 
@@ -224,6 +226,8 @@ Early, built in the open. What exists today:
 | [`crates/control`](crates/control) | Control-plane API (axum), orchestrator, judge client, Kubernetes spawner, tool gateway, Postgres store and migrations |
 | [`crates/runner`](crates/runner) | The agent loop inside each pod: task → model → tools → result, all through the gateway |
 | [`crates/site`](crates/site) | Serves the write-up or the dashboard from [`site/`](site), by network |
+| [`crates/mcp`](crates/mcp) | The MCP door: six fixed tools, the caller's own token, a network gate before the body is read |
+| [`crates/fetcher`](crates/fetcher) | The one pod with internet access: an address-checked GET and a search adapter |
 | [`crates/mcp`](crates/mcp) | The MCP door: a stateless MCP server whose six tools each call one control-plane route with the caller's own token |
 | [`examples/`](examples) | Templates and config on made-up workloads, tested to load and render |
 | [`deploy/roles.sql`](deploy/roles.sql) | The INSERT-only audit role |

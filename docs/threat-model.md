@@ -407,7 +407,29 @@ the pod in plaintext inside the node, as the dashboard's do.
 
 ---
 
-## 9. Supply chain
+## 10. The web fetcher
+
+**Protecting:** the cluster and the tailnet, from a service that is deliberately allowed to talk to the internet.
+
+**Status:** built (`crates/fetcher`), not yet deployed. It is the only pod outside the gateway's own egress that reaches anything public.
+
+**Attacker:** a page that wants to be fetched from somewhere it should not be; a search result or page body that wants to be read as an instruction; a redirect chain; a body that expands without limit.
+
+**What stops them:**
+
+- **The address policy is a refusal, not a warning.** Only `http`/`https` on ports 80 and 443; no credentials in the URL; an IP literal (including `2130706433`, `0x7f000001`, `127.1`, bracketed IPv6, IPv4-mapped and the deprecated IPv4-compatible form) is parsed and judged, never string-matched. A host name is resolved once, every answer must be public, and the connection is made to the address that was checked, so a second lookup cannot return something else. The NAT64 forms are folded to the IPv4 address they carry and judged as that.
+- **Nothing can relax it.** There is no environment variable, config key or flag that widens the address policy; the test-only injection point is a `cfg(test)` stub for a loopback server.
+- **Redirects are re-checked one hop at a time**, at most five; a redirect to a private address is refused before the next socket opens.
+- **Bounded by construction:** a wall-clock deadline, a 1 MiB read cap applied before and after decompression (so a gzip bomb is cut, not expanded), a content-type allowlist, and a text cap. A body that is not decoded is refused rather than guessed at.
+- **Output is data.** Fetched text is returned as text inside JSON, never rendered or parsed as instructions, and the closing `</data>` fence the runner wraps tool output in is defanged so a page cannot end the data block early.
+- **Reachable only from the gateway.** Its NetworkPolicy admits one source (the gateway pods) and its egress is DNS, SearXNG and the public internet with every private range excluded — a second lock on the door the in-app policy already closes.
+- **No secret of its own.** It holds only the bearer the gateway presents, so it cannot act as anything but "the service the gateway calls".
+
+**Residual risk:** the fetcher can still be used to *exfiltrate* what the agent chooses to put in a URL. An agent that has decided to leak its task text can put it in a query string on a host it names; nothing here can tell that query from a legitimate one. The mitigation is the template's tool list and the agent's purpose, not the fetcher. And a page can be slow, so it costs time; the deadline bounds that but does not remove it.
+
+---
+
+## 11. Supply chain
 
 **Protecting:** what an agent is told to do, and what it runs.
 
