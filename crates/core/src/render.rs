@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::core::v1::{
-    Capabilities, ConfigMap, Container, EmptyDirVolumeSource, EnvVar, LocalObjectReference,
-    PodSecurityContext, PodSpec, ProjectedVolumeSource, ResourceRequirements, SeccompProfile,
+    Capabilities, ConfigMap, ConfigMapVolumeSource, Container, EmptyDirVolumeSource, EnvVar,
+    LocalObjectReference, PodSecurityContext, PodSpec, ProjectedVolumeSource, ResourceRequirements, SeccompProfile,
     SecurityContext, ServiceAccount, ServiceAccountTokenProjection, Volume, VolumeMount,
     VolumeProjection,
 };
@@ -122,8 +122,6 @@ pub fn object_name(agent: &AgentId) -> String {
     format!("agent-{agent}")
 }
 
-/// Render the objects for `agent` running `template` with `granted` capabilities.
-#[allow(clippy::too_many_lines)] // one declarative object tree; splitting hides the security settings
 /// Where the read-only skill bundle is mounted in the agent pod.
 pub const SKILL_DIR: &str = "/skills";
 
@@ -174,6 +172,17 @@ pub fn render(
     granted: &BTreeSet<Capability>,
     cfg: &RenderConfig,
 ) -> Result<Rendered, RenderError> {
+    check_grants(template, granted, cfg)?;
+    let id = Identity::new(template, agent, cfg);
+    Ok(Rendered {
+        service_account: service_account(&id),
+        network_policy: network_policy(&id, agent, template, cfg)?,
+        pod: pod(&id, template, agent, granted, cfg),
+        skills: skills_config_map(&id, template, agent),
+    })
+}
+
+fn check_grants(template: &Template, granted: &BTreeSet<Capability>, cfg: &RenderConfig) -> Result<(), RenderError> {
     if cfg.token_seconds < MIN_TOKEN_SECONDS {
         return Err(RenderError::TokenTooShort);
     }
@@ -183,172 +192,232 @@ pub fn render(
     if granted.contains(&Capability::PersistentState) {
         return Err(RenderError::Unsupported(Capability::PersistentState.as_str()));
     }
+    Ok(())
+}
 
-    let name = object_name(agent);
-    let selector: BTreeMap<String, String> = [(labels::AGENT.to_owned(), agent.to_string())].into();
-    let mut obj_labels = selector.clone();
-    obj_labels.insert(labels::MANAGED_BY.into(), labels::MANAGER.into());
-    obj_labels.insert(labels::TEMPLATE.into(), template.id.to_string());
-    obj_labels.insert(labels::TIER.into(), template.tier.as_str().into());
-    let meta = |annotations: Option<BTreeMap<String, String>>| ObjectMeta {
-        name: Some(name.clone()),
-        namespace: Some(cfg.namespace.clone()),
-        labels: Some(obj_labels.clone()),
-        annotations,
-        ..ObjectMeta::default()
-    };
+fn selector(agent: &AgentId) -> BTreeMap<String, String> {
+    [(labels::AGENT.to_owned(), agent.to_string())].into()
+}
 
-    let service_account = ServiceAccount {
-        metadata: meta(None),
+/// Name, namespace and labels shared by every object of one agent.
+struct Identity<'a> {
+    name: String,
+    namespace: &'a str,
+    labels: BTreeMap<String, String>,
+}
+
+impl<'a> Identity<'a> {
+    fn new(template: &Template, agent: &AgentId, cfg: &'a RenderConfig) -> Self {
+        let mut obj_labels = selector(agent);
+        obj_labels.insert(labels::MANAGED_BY.into(), labels::MANAGER.into());
+        obj_labels.insert(labels::TEMPLATE.into(), template.id.to_string());
+        obj_labels.insert(labels::TIER.into(), template.tier.as_str().into());
+        Self { name: object_name(agent), namespace: &cfg.namespace, labels: obj_labels }
+    }
+
+    fn meta(&self, annotations: Option<BTreeMap<String, String>>) -> ObjectMeta {
+        ObjectMeta {
+            name: Some(self.name.clone()),
+            namespace: Some(self.namespace.to_owned()),
+            labels: Some(self.labels.clone()),
+            annotations,
+            ..ObjectMeta::default()
+        }
+    }
+}
+
+fn service_account(id: &Identity) -> ServiceAccount {
+    ServiceAccount {
+        metadata: id.meta(None),
         automount_service_account_token: Some(false),
         ..ServiceAccount::default()
-    };
+    }
+}
 
-    let network_policy = NetworkPolicy {
-        metadata: meta(None),
+fn network_policy(id: &Identity, agent: &AgentId, template: &Template, cfg: &RenderConfig) -> Result<NetworkPolicy, RenderError> {
+    Ok(NetworkPolicy {
+        metadata: id.meta(None),
         spec: Some(NetworkPolicySpec {
-            pod_selector: Some(LabelSelector { match_labels: Some(selector), ..LabelSelector::default() }),
+            pod_selector: Some(LabelSelector { match_labels: Some(selector(agent)), ..LabelSelector::default() }),
             policy_types: Some(vec!["Ingress".into(), "Egress".into()]),
             ingress: Some(vec![]),
             egress: Some(egress_rules(template, cfg)?),
         }),
-    };
+    })
+}
 
-    let annotations: BTreeMap<String, String> = [
+fn pod(id: &Identity, template: &Template, agent: &AgentId, granted: &BTreeSet<Capability>, cfg: &RenderConfig) -> Pod {
+    Pod {
+        metadata: id.meta(Some(pod_annotations(template, granted))),
+        spec: Some(pod_spec(&id.name, template, agent, cfg)),
+        ..Pod::default()
+    }
+}
+
+fn pod_annotations(template: &Template, granted: &BTreeSet<Capability>) -> BTreeMap<String, String> {
+    [
         ("agents.ilmal.se/template-version".to_owned(), template.version.to_string()),
         (
             "agents.ilmal.se/granted".to_owned(),
             granted.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(","),
         ),
     ]
-    .into();
+    .into()
+}
 
-    let resources: BTreeMap<String, Quantity> = [
-        ("cpu".to_owned(), Quantity(template.resources.cpu.clone())),
-        ("memory".to_owned(), Quantity(template.resources.memory.clone())),
-    ]
-    .into();
+fn pod_spec(name: &str, template: &Template, agent: &AgentId, cfg: &RenderConfig) -> PodSpec {
+    PodSpec {
+        service_account_name: Some(name.to_owned()),
+        automount_service_account_token: Some(false),
+        enable_service_links: Some(false),
+        host_network: Some(false),
+        host_pid: Some(false),
+        host_ipc: Some(false),
+        restart_policy: Some("Never".into()),
+        runtime_class_name: match &template.runtime {
+            Runtime::Sandboxed { runtime_class } => Some(runtime_class.clone()),
+            Runtime::Standard => None,
+        },
+        node_selector: (!cfg.node_selector.is_empty()).then(|| cfg.node_selector.clone()),
+        image_pull_secrets: (!cfg.image_pull_secrets.is_empty()).then(|| {
+            cfg.image_pull_secrets
+                .iter()
+                .map(|n| LocalObjectReference { name: n.clone() })
+                .collect()
+        }),
+        security_context: Some(pod_security_context()),
+        containers: vec![container(template, agent, cfg)],
+        volumes: Some(volumes(template, agent, cfg)),
+        ..PodSpec::default()
+    }
+}
 
-    let env = |k: &str, v: String| EnvVar { name: k.into(), value: Some(v), ..EnvVar::default() };
+fn runtime_default_seccomp() -> SeccompProfile {
+    SeccompProfile { type_: "RuntimeDefault".into(), ..SeccompProfile::default() }
+}
 
-    let container = Container {
+fn pod_security_context() -> PodSecurityContext {
+    PodSecurityContext {
+        run_as_non_root: Some(true),
+        run_as_user: Some(AGENT_UID),
+        run_as_group: Some(AGENT_UID),
+        fs_group: Some(AGENT_UID),
+        seccomp_profile: Some(runtime_default_seccomp()),
+        ..PodSecurityContext::default()
+    }
+}
+
+fn container_security_context() -> SecurityContext {
+    SecurityContext {
+        allow_privilege_escalation: Some(false),
+        privileged: Some(false),
+        read_only_root_filesystem: Some(true),
+        run_as_non_root: Some(true),
+        capabilities: Some(Capabilities { drop: Some(vec!["ALL".into()]), add: None }),
+        seccomp_profile: Some(runtime_default_seccomp()),
+        ..SecurityContext::default()
+    }
+}
+
+fn container(template: &Template, agent: &AgentId, cfg: &RenderConfig) -> Container {
+    let resources = container_resources(template);
+    Container {
         name: "agent".into(),
         image: Some(template.image.clone()),
         image_pull_policy: Some("IfNotPresent".into()),
-        env: Some(vec![
-            env("AGENT_ID", agent.to_string()),
-            env("TEMPLATE_ID", template.id.to_string()),
-            env("GATEWAY_URL", cfg.gateway_url.clone()),
-            env("GATEWAY_TOKEN_FILE", format!("{TOKEN_DIR}/token")),
-        ]),
+        env: Some(container_env(template, agent, cfg)),
         resources: Some(ResourceRequirements {
             requests: Some(resources.clone()),
             limits: Some(resources),
             ..ResourceRequirements::default()
         }),
-        security_context: Some(SecurityContext {
-            allow_privilege_escalation: Some(false),
-            privileged: Some(false),
-            read_only_root_filesystem: Some(true),
-            run_as_non_root: Some(true),
-            capabilities: Some(Capabilities { drop: Some(vec!["ALL".into()]), add: None }),
-            seccomp_profile: Some(SeccompProfile { type_: "RuntimeDefault".into(), ..SeccompProfile::default() }),
-            ..SecurityContext::default()
-        }),
-        volume_mounts: Some({
-            let mut m = vec![
-                VolumeMount { name: "tmp".into(), mount_path: "/tmp".into(), ..VolumeMount::default() },
-                VolumeMount { name: "gateway-token".into(), mount_path: TOKEN_DIR.into(), read_only: Some(true), ..VolumeMount::default() },
-            ];
-            if !template.skills.is_empty() {
-                m.push(VolumeMount {
-                    name: "skills".into(),
-                    mount_path: SKILL_DIR.into(),
-                    read_only: Some(true),
-                    ..VolumeMount::default()
-                });
-            }
-            m
-        }),
+        security_context: Some(container_security_context()),
+        volume_mounts: Some(volume_mounts(template)),
         ..Container::default()
-    };
+    }
+}
 
-    let pod = Pod {
-        metadata: meta(Some(annotations)),
-        spec: Some(PodSpec {
-            service_account_name: Some(name.clone()),
-            automount_service_account_token: Some(false),
-            enable_service_links: Some(false),
-            host_network: Some(false),
-            host_pid: Some(false),
-            host_ipc: Some(false),
-            restart_policy: Some("Never".into()),
-            runtime_class_name: match &template.runtime {
-                Runtime::Sandboxed { runtime_class } => Some(runtime_class.clone()),
-                Runtime::Standard => None,
-            },
-            node_selector: (!cfg.node_selector.is_empty()).then(|| cfg.node_selector.clone()),
-            image_pull_secrets: (!cfg.image_pull_secrets.is_empty()).then(|| {
-                cfg.image_pull_secrets
-                    .iter()
-                    .map(|n| LocalObjectReference { name: n.clone() })
-                    .collect()
-            }),
-            security_context: Some(PodSecurityContext {
-                run_as_non_root: Some(true),
-                run_as_user: Some(AGENT_UID),
-                run_as_group: Some(AGENT_UID),
-                fs_group: Some(AGENT_UID),
-                seccomp_profile: Some(SeccompProfile { type_: "RuntimeDefault".into(), ..SeccompProfile::default() }),
-                ..PodSecurityContext::default()
-            }),
-            containers: vec![container],
-            volumes: Some(vec![
-                Volume {
-                    name: "tmp".into(),
-                    empty_dir: Some(EmptyDirVolumeSource { size_limit: Some(Quantity("1Gi".into())), ..EmptyDirVolumeSource::default() }),
-                    ..Volume::default()
-                },
-                Volume {
-                    name: "gateway-token".into(),
-                    projected: Some(ProjectedVolumeSource {
-                        sources: Some(vec![VolumeProjection {
-                            service_account_token: Some(ServiceAccountTokenProjection {
-                                audience: Some(cfg.token_audience.clone()),
-                                expiration_seconds: Some(cfg.token_seconds),
-                                path: "token".into(),
-                            }),
-                            ..VolumeProjection::default()
-                        }]),
-                        ..ProjectedVolumeSource::default()
-                    }),
-                    ..Volume::default()
-                },
-            ].into_iter()
-            .chain((!template.skills.is_empty()).then(|| Volume {
-                name: "skills".into(),
-                config_map: Some(k8s_openapi::api::core::v1::ConfigMapVolumeSource {
-                    name: skills_name(agent),
-                    ..k8s_openapi::api::core::v1::ConfigMapVolumeSource::default()
+fn container_resources(template: &Template) -> BTreeMap<String, Quantity> {
+    [
+        ("cpu".to_owned(), Quantity(template.resources.cpu.clone())),
+        ("memory".to_owned(), Quantity(template.resources.memory.clone())),
+    ]
+    .into()
+}
+
+fn container_env(template: &Template, agent: &AgentId, cfg: &RenderConfig) -> Vec<EnvVar> {
+    let env = |k: &str, v: String| EnvVar { name: k.into(), value: Some(v), ..EnvVar::default() };
+    vec![
+        env("AGENT_ID", agent.to_string()),
+        env("TEMPLATE_ID", template.id.to_string()),
+        env("GATEWAY_URL", cfg.gateway_url.clone()),
+        env("GATEWAY_TOKEN_FILE", format!("{TOKEN_DIR}/token")),
+    ]
+}
+
+fn volume_mounts(template: &Template) -> Vec<VolumeMount> {
+    let mut mounts = vec![
+        VolumeMount { name: "tmp".into(), mount_path: "/tmp".into(), ..VolumeMount::default() },
+        VolumeMount { name: "gateway-token".into(), mount_path: TOKEN_DIR.into(), read_only: Some(true), ..VolumeMount::default() },
+    ];
+    if !template.skills.is_empty() {
+        mounts.push(VolumeMount {
+            name: "skills".into(),
+            mount_path: SKILL_DIR.into(),
+            read_only: Some(true),
+            ..VolumeMount::default()
+        });
+    }
+    mounts
+}
+
+fn volumes(template: &Template, agent: &AgentId, cfg: &RenderConfig) -> Vec<Volume> {
+    let mut volumes = vec![scratch_volume(), token_volume(cfg)];
+    if !template.skills.is_empty() {
+        volumes.push(skills_volume(agent));
+    }
+    volumes
+}
+
+fn scratch_volume() -> Volume {
+    Volume {
+        name: "tmp".into(),
+        empty_dir: Some(EmptyDirVolumeSource { size_limit: Some(Quantity("1Gi".into())), ..EmptyDirVolumeSource::default() }),
+        ..Volume::default()
+    }
+}
+
+fn token_volume(cfg: &RenderConfig) -> Volume {
+    Volume {
+        name: "gateway-token".into(),
+        projected: Some(ProjectedVolumeSource {
+            sources: Some(vec![VolumeProjection {
+                service_account_token: Some(ServiceAccountTokenProjection {
+                    audience: Some(cfg.token_audience.clone()),
+                    expiration_seconds: Some(cfg.token_seconds),
+                    path: "token".into(),
                 }),
-                ..Volume::default()
-            }))
-            .collect()),
-            ..PodSpec::default()
+                ..VolumeProjection::default()
+            }]),
+            ..ProjectedVolumeSource::default()
         }),
-        ..Pod::default()
-    };
+        ..Volume::default()
+    }
+}
 
-    let skills = (!template.skills.is_empty()).then(|| ConfigMap {
-        metadata: ObjectMeta {
-            name: Some(skills_name(agent)),
-            namespace: Some(cfg.namespace.clone()),
-            labels: Some(obj_labels.clone()),
-            ..ObjectMeta::default()
-        },
+fn skills_volume(agent: &AgentId) -> Volume {
+    Volume {
+        name: "skills".into(),
+        config_map: Some(ConfigMapVolumeSource { name: skills_name(agent), ..ConfigMapVolumeSource::default() }),
+        ..Volume::default()
+    }
+}
+
+fn skills_config_map(id: &Identity, template: &Template, agent: &AgentId) -> Option<ConfigMap> {
+    (!template.skills.is_empty()).then(|| ConfigMap {
+        metadata: ObjectMeta { name: Some(skills_name(agent)), ..id.meta(None) },
         ..ConfigMap::default()
-    });
-    Ok(Rendered { service_account, network_policy, pod, skills })
+    })
 }
 
 /// DNS to kube-dns, the gateway, and each named target. Nothing else.
@@ -535,6 +604,38 @@ mod tests {
         let sb = tpl("grantable: [code-exec]", "{ kind: sandboxed, runtime_class: gvisor }");
         let r = render(&sb, &agent(), &granted, &cfg()).expect("renders");
         assert_eq!(spec(&r).runtime_class_name.as_deref(), Some("gvisor"));
+    }
+
+    #[test]
+    fn every_example_template_renders_to_the_same_bytes() {
+        use sha2::{Digest, Sha256};
+        let sources = [
+            include_str!("../../../examples/templates/catalog-analyst.yaml"),
+            include_str!("../../../examples/templates/docs-summarizer.yaml"),
+            include_str!("../../../examples/templates/refund-reconciler.yaml"),
+            include_str!("../../../examples/templates/repo-fix.yaml"),
+        ];
+        let mut templates: Vec<Template> = sources.iter().map(|s| Template::from_yaml(s).expect("example")).collect();
+        templates.push(tpl("grantable: [code-exec]", "{ kind: sandboxed, runtime_class: gvisor }"));
+        let bare = RenderConfig { node_selector: BTreeMap::new(), image_pull_secrets: Vec::new(), ..cfg() };
+        let mut json = String::new();
+        for t in &templates {
+            let mut grants = vec![BTreeSet::new()];
+            if t.grantable.contains(&Capability::CodeExec) {
+                grants.push([Capability::CodeExec].into());
+            }
+            for granted in &grants {
+                for c in [cfg(), bare.clone()] {
+                    let r = render(t, &agent(), granted, &c).expect("renders");
+                    json += &serde_json::to_string(&(&r.service_account, &r.network_policy, &r.pod, &r.skills)).expect("json");
+                    json.push('\n');
+                }
+            }
+        }
+        assert_eq!(
+            hex::encode(Sha256::digest(json.as_bytes())),
+            "d79fa9575a2c8d885f98a21f8329a4ee0c21bda38529963a8e5124ff820feed1"
+        );
     }
 
     #[test]
