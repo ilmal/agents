@@ -52,6 +52,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-mcp"
+version = "0.1.0"
+dependencies = [
+ "agents-core",
+ "axum",
+ "http-body",
+ "http-body-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "agents-runner"
 version = "0.1.0"
 dependencies = [
