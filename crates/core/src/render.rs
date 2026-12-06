@@ -155,6 +155,8 @@ pub fn skill_bundle(agent: &AgentId, template: &Template, files: &BTreeMap<Strin
             ..ObjectMeta::default()
         },
         data: (!data.is_empty()).then_some(data),
+        // An agent's skills are frozen at spawn: nothing may edit what it was told.
+        immutable: Some(true),
         ..ConfigMap::default()
     })
 }
