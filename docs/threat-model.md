@@ -188,16 +188,22 @@ rewrite history wholesale.
 
 **How they would try it:** a kernel exploit from inside the container.
 
-**What stops them:** nothing yet. gVisor is **not installed** on cn1 or cn2, so
-the `code-exec` capability is refused at the policy layer for every template.
-That refusal is the control, and it is why a code-executing template cannot
-exist today.
+**What stops them:** gVisor, **installed and verified on cn2** (2026-12-06).
+A template that grants `code-exec` must also declare a sandboxed runtime, and
+the renderer refuses one without the other, so a code-executing template always
+runs under `runsc`. Proven: a pod with `runtimeClassName: gvisor` reports
+`Linux version 4.19.0-gvisor` (the sandbox's synthetic kernel, not the host's
+5.15), cannot read `/sys/class/dmi/id/*`, and sees a synthetic `/proc/cpuinfo`.
 
-When gVisor is installed, a template that grants `code-exec` must also declare
-`sandboxed` runtime, and the renderer refuses one without the other. The gap
-between installing gVisor and trusting it is the untested part: it needs a
-real escape attempt against the installed runtime before that claim is worth
-anything.
+**Not yet on cn1**, and cn1 is where etcd and the control plane live, so cn1 is
+the one that matters most; installing there is the same steps (it still needs a
+root shell) and should happen before anything untrusted is scheduled there.
+RuntimeClass scheduling already routes a `gvisor` pod only to a node that has
+the handler, so a code-exec pod cannot land on an unsandboxed node.
+
+The gap between installing gVisor and trusting it is still the untested part:
+a real escape attempt against the installed runtime, not a kernel-version
+check, is what makes the boundary worth claiming.
 
 ### Installing it (needs root on each node)
 
