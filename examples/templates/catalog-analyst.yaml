@@ -7,7 +7,7 @@ purpose: Aggregate sales analysis by title and region; never individual customer
 image: registry.example/agents/runner:0.1.0
 runtime: { kind: standard }
 skills: [sql-readonly]
-egress: [llm-api, tool-gateway]
+egress: [tool-gateway]
 tools:
   - { name: db-query-ro, sensitivity: high }
   - { name: chart, sensitivity: low }

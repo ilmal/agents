@@ -463,7 +463,7 @@ mod tests {
 
     fn tpl(extra: &str, runtime: &str) -> Template {
         Template::from_yaml(&format!(
-            "id: pr-reviewer\nversion: 3\ntier: medium\npurpose: review PRs\nimage: r/runner:1.4\nruntime: {runtime}\negress: [llm-api, tool-gateway]\n{extra}"
+            "id: pr-reviewer\nversion: 3\ntier: medium\npurpose: review PRs\nimage: r/runner:1.4\nruntime: {runtime}\negress: [tool-gateway]\n{extra}"
         ))
         .expect("fixture template")
     }
@@ -581,7 +581,7 @@ mod tests {
             .flat_map(|r| r.to.iter().flatten())
             .filter_map(|p| p.namespace_selector.as_ref()?.match_labels.as_ref()?.get("kubernetes.io/metadata.name").cloned())
             .collect();
-        assert_eq!(ns, ["kube-system", "agents-control", "llm"]);
+        assert_eq!(ns, ["kube-system", "agents-control"]);
         assert!(np.egress.iter().flatten().flat_map(|r| r.to.iter().flatten()).all(|p| p.ip_block.is_none()));
         let sel = np.pod_selector.as_ref().and_then(|s| s.match_labels.as_ref());
         assert_eq!(sel.and_then(|m| m.get(labels::AGENT)).map(String::as_str), Some("a-7f3c9e01"));
@@ -634,7 +634,7 @@ mod tests {
         }
         assert_eq!(
             hex::encode(Sha256::digest(json.as_bytes())),
-            "d79fa9575a2c8d885f98a21f8329a4ee0c21bda38529963a8e5124ff820feed1"
+            "24422821020c4b3db93ad439ecb8e244fcdb6c32a0f1046c9d663ec6e7fb1568"
         );
     }
 

@@ -7,7 +7,7 @@ purpose: Summarize an internal document and post the summary as a comment
 image: registry.example/agents/runner:0.1.0
 runtime: { kind: standard }
 skills: [summarize]
-egress: [llm-api, tool-gateway]
+egress: [tool-gateway]
 tools:
   - { name: read-doc, sensitivity: low }
   - { name: post-comment, sensitivity: medium }

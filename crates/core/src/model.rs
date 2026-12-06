@@ -387,7 +387,7 @@ tier: high
 purpose: Aggregate analysis of sales data
 image: registry.example/agents/runner:1.4
 runtime: { kind: standard }
-egress: [llm-api, tool-gateway]
+egress: [tool-gateway]
 tools:
   - { name: db-query-ro, sensitivity: high }
   - { name: chart, sensitivity: low }
