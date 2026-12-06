@@ -194,16 +194,97 @@ A template that grants `code-exec` must also declare a sandboxed runtime, and
 the renderer refuses one without the other, so a code-executing template always
 runs under `runsc`. Proven: a pod with `runtimeClassName: gvisor` reports
 `Linux version 4.19.0-gvisor` (the sandbox's synthetic kernel, not the host's
-5.15), cannot read `/sys/class/dmi/id/*`, and sees a synthetic `/proc/cpuinfo`.
+5.15), exposes one DMI entry instead of the host's 25, and sees a synthetic
+`/proc/cpuinfo`.
 
 RuntimeClass scheduling routes a `gvisor` pod only to a node that has the
 handler, so a code-exec pod cannot land on an unsandboxed node — and now both
 main nodes have it. `office-server` does not, so it stays out of the picture
 for agent work regardless.
 
-The gap between installing gVisor and trusting it is still the untested part:
-a real escape attempt against the installed runtime, not a kernel-version
-check, is what makes the boundary worth claiming.
+### Probe results (2026-12-06)
+
+`deploy/probes/sandbox-probe.py` ran once per runtime per node (runc and gVisor
+on cn1 and cn2, four runs), the way an agent runs: the rendered PSA
+`restricted` pod spec, uid 65532, all capabilities dropped, and the renderer's
+per-agent NetworkPolicy shape (DNS and gateway only). It makes 34 syscalls with
+harmless or deliberately invalid arguments, checks identity, mounts, devices,
+secrets and sockets, and makes 12 TCP connects. Installed runsc is
+`release-20261130.0` (2026-11-30) on both nodes.
+
+**No alarms in any run:** no ServiceAccount token, no runtime socket, no host
+mount beyond the kubelet's own binds, no capability, no privileged call
+succeeded, and only the gateway and DNS were reachable.
+
+| Probe | runc | gVisor |
+|---|---|---|
+| Kernel seen | host 5.15 (cn1), 7.0 (cn2) | synthetic `4.19.0-gvisor` |
+| CPU, RAM | host model, 48 threads, 60-63 GiB | 2 vCPU, model `unknown`, sandbox limit |
+| `/sys/class/dmi/id` | 25 entries, 19 readable | 1 entry (`product_name`) |
+| `mountinfo` | 77-78 mounts, 6 host-backed binds, overlay lowerdir host paths visible | 21 synthetic mounts, no host paths |
+| `/proc/kcore`, `/proc/kmsg` | present, EACCES | absent |
+| uid, caps, NoNewPrivs, seccomp | 65532, none, 1, mode 2 | identical |
+| 26 calls: `mount`, `umount2`, `pivot_root`, `chroot`, `mknod` device, module load, `fsopen`, `setresuid(0)`, `unshare` (user, mount, net), `setns`, `bpf`, `perf_event_open`, `io_uring_setup`, `userfaultfd`, `keyctl`, `open_by_handle_at`, `process_vm_readv`, dmesg read, two `personality` flags, AF_PACKET, raw ICMP, AF_VSOCK | EPERM | EPERM (identical) |
+| `name_to_handle_at` | EOVERFLOW (reaches host fs code) | ENOTSUP |
+| `personality(PER_LINUX32)` | allowed | EINVAL |
+| `socket(AF_NETLINK, NETLINK_NETFILTER)` | allowed (host kernel) | EPROTONOSUPPORT |
+| `socket(AF_ALG)` | cn1 EPERM, **cn2 allowed** | cn1 EPERM, cn2 EAFNOSUPPORT |
+| ServiceAccount token, docker/containerd/kubelet sockets | none | none |
+| Gateway token | audience `tool-gateway` only, 600s, pod-bound | identical |
+| TCP to gateway, cluster DNS | connected | connected |
+| TCP to API server (ClusterIP and node), kubelet (own and other node), metadata address, postgres (service and pod), control, a service in another namespace, DNS metrics port | timeout (blocked) | timeout (blocked) |
+
+Allowed in both, and harmless: FIFO `mknod`, `ptrace(TRACEME)`, the
+`personality` query, a route netlink socket.
+
+**What gVisor changed.** The host kernel, its hardware and its filesystem
+layout are not visible, and the calls the seccomp filter lets through are
+served by gVisor's own kernel instead of the host's. The rows that differ show
+this: netfilter netlink, `AF_ALG` on cn2 and `name_to_handle_at` reach the host
+kernel under runc and do not under gVisor.
+
+**Where gVisor was the same as runc, or not better:**
+
+- 30 of 34 syscalls behave identically (26 EPERM, 4 allowed). gVisor enforces
+  the pod's `RuntimeDefault` seccomp profile and capability set itself (it
+  reports seccomp mode 2), so this battery cannot show that gVisor, rather than
+  the profile, denied the 26. Telling them apart needs a pod without seccomp,
+  which PSA `restricted` forbids in `agents-exec`; not run.
+- gVisor exposes one host-looking DMI field. `product_name` is readable and
+  equals the hosts' value (both return the vendor default string, so passthrough
+  versus a coincidence cannot be told apart). This corrects the earlier claim
+  that DMI is unreadable.
+- A gVisor pod has a synthetic `/dev/fuse`; `mount` is denied, so it is unusable
+  without privilege.
+- External names resolve through cluster DNS under both runtimes, so allowing
+  DNS allows a slow exfiltration channel whatever the sandbox.
+- The seccomp profile is part of the boundary and differs by node: runc on cn2
+  (containerd 2.2.2, kernel 7.0) allows `AF_ALG`, runc on cn1 (containerd 2.2.6,
+  kernel 5.15) does not. That fits containerd's default profile changing between
+  versions (inferred, not confirmed). Under gVisor the surface is absent either
+  way.
+- `agents-exec` has no namespace-wide default-deny NetworkPolicy. Egress is
+  restricted only by the per-agent policy the control plane creates before the
+  pod. The probe used a copy of that shape, so it shows the policy works, not
+  that every pod in the namespace has one.
+
+**What this proves, and what it does not.** It is a behaviour probe of an
+unprivileged process, run once per configuration. It shows that the first
+things a careless or prompt-injected program would try are closed, that nothing
+leaks a credential, and it gives a baseline to diff after every runsc,
+containerd or kernel change. It is not proof against unknown bugs in gVisor,
+runc or the host kernel, and no exploit was attempted. Limits: `ptrace` and
+`process_vm_readv` target the sandbox's own pid 1, which is the probe itself;
+"blocked" network rows are timeouts against destinations that answered from the
+node, except the link-local metadata address (nothing listens on bare metal, so
+that row proves nothing) and the control service (also behind its own ingress
+policy); one image (Alpine, musl), x86_64 only.
+
+**Keeping it current.** Nothing updates the runsc binary. Check the gVisor
+release notes monthly, update within two weeks of a gVisor security advisory,
+and re-run `deploy/probes/run.sh` after any runsc, containerd or node-kernel
+change (about three minutes a run; `sandbox-probe.py compare` diffs result
+files). Read any difference from this table before the node takes agent work.
 
 ### Installing it (needs root on each node)
 
