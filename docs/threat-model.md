@@ -188,18 +188,18 @@ rewrite history wholesale.
 
 **How they would try it:** a kernel exploit from inside the container.
 
-**What stops them:** gVisor, **installed and verified on cn2** (2026-12-06).
+**What stops them:** gVisor, **installed and verified on both cn1 and cn2**
+(2026-12-06).
 A template that grants `code-exec` must also declare a sandboxed runtime, and
 the renderer refuses one without the other, so a code-executing template always
 runs under `runsc`. Proven: a pod with `runtimeClassName: gvisor` reports
 `Linux version 4.19.0-gvisor` (the sandbox's synthetic kernel, not the host's
 5.15), cannot read `/sys/class/dmi/id/*`, and sees a synthetic `/proc/cpuinfo`.
 
-**Not yet on cn1**, and cn1 is where etcd and the control plane live, so cn1 is
-the one that matters most; installing there is the same steps (it still needs a
-root shell) and should happen before anything untrusted is scheduled there.
-RuntimeClass scheduling already routes a `gvisor` pod only to a node that has
-the handler, so a code-exec pod cannot land on an unsandboxed node.
+RuntimeClass scheduling routes a `gvisor` pod only to a node that has the
+handler, so a code-exec pod cannot land on an unsandboxed node — and now both
+main nodes have it. `office-server` does not, so it stays out of the picture
+for agent work regardless.
 
 The gap between installing gVisor and trusting it is still the untested part:
 a real escape attempt against the installed runtime, not a kernel-version
