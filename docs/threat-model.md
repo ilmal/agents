@@ -407,7 +407,7 @@ the pod in plaintext inside the node, as the dashboard's do.
 
 ---
 
-## 10. The web fetcher
+## 9. The web fetcher
 
 **Protecting:** the cluster and the tailnet, from a service that is deliberately allowed to talk to the internet.
 
@@ -429,7 +429,7 @@ the pod in plaintext inside the node, as the dashboard's do.
 
 ---
 
-## 11. Supply chain
+## 10. Supply chain
 
 **Protecting:** what an agent is told to do, and what it runs.
 
