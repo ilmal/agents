@@ -1,6 +1,6 @@
 //! An MCP integration may never be an operator: the config refuses to load
 //! one that holds `spawn:*`, `approve:*` or `manage:all`, however it is named.
-#![allow(clippy::expect_used, clippy::unwrap_used, missing_docs)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic, missing_docs)]
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
