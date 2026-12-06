@@ -395,6 +395,64 @@ async fn api_takes_identity_from_the_token_only() {
 }
 
 #[tokio::test]
+async fn a_spawn_only_mcp_token_sees_and_touches_only_its_own_agents() {
+    let Some(w) = world(true).await else { return };
+    let spawn_only = |id: &str, token: &str| caller(id, CallerKind::Mcp, token, &["spawn:tier<=low"], Some(&["docs-summarizer"]));
+    let mut cfg = (*w.cfg).clone();
+    cfg.callers.extend([spawn_only("mcp:alpha", "alpha-token"), spawn_only("mcp:beta", "beta-token")]);
+    let app = router(AppState { orch: w.orch.clone(), cfg: Arc::new(cfg) });
+    let send = |method: &str, path: &str, token: &str| {
+        let mut b = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}"));
+        let body = if method == "POST" && path == "/v1/spawn" {
+            b = b.header("content-type", "application/json");
+            Body::from(serde_json::json!({"template_id": "docs-summarizer", "task_payload": {"goal": "x"}}).to_string())
+        } else {
+            Body::empty()
+        };
+        b.body(body).unwrap()
+    };
+    let json = |r: axum::response::Response| async move { serde_json::from_slice::<serde_json::Value>(&r.into_body().collect().await.unwrap().to_bytes()).unwrap() };
+
+    let mut started = BTreeMap::new();
+    for (who, token) in [("alpha", "alpha-token"), ("beta", "beta-token"), ("operator", "op-token")] {
+        let r = app.clone().oneshot(send("POST", "/v1/spawn", token)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = json(r).await;
+        assert_eq!(body["result"], "spawned", "{who}: {body}");
+        started.insert(who, body["agent_id"].as_str().unwrap().to_owned());
+    }
+    let listed = |token: &'static str| {
+        let app = app.clone();
+        let req = send("GET", "/v1/agents", token);
+        async move {
+            let r = app.oneshot(req).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let mut ids: Vec<String> = json(r).await.as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_owned()).collect();
+            ids.sort();
+            ids
+        }
+    };
+    // The listing is filtered by who is asking, not by a scope the token lacks.
+    assert_eq!(listed("alpha-token").await, [started["alpha"].clone()]);
+    assert_eq!(listed("beta-token").await, [started["beta"].clone()]);
+    let mut everyone: Vec<String> = started.values().cloned().collect();
+    everyone.sort();
+    assert_eq!(listed("op-token").await, everyone);
+
+    // Another integration's agent is invisible by id too, and cannot be killed.
+    let theirs = format!("/v1/agents/{}", started["beta"]);
+    assert_eq!(app.clone().oneshot(send("GET", &theirs, "alpha-token")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(app.clone().oneshot(send("GET", &theirs, "beta-token")).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(send("POST", &format!("{theirs}/kill"), "alpha-token")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(w.orch.store.agent(&started["beta"]).await.unwrap().unwrap().status, "running");
+
+    // Nothing an operator-only route would show.
+    for path in ["/v1/approvals", "/v1/audit", "/v1/audit/verify"] {
+        assert_eq!(app.clone().oneshot(send("GET", path, "alpha-token")).await.unwrap().status(), StatusCode::FORBIDDEN, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn app_role_cannot_rewrite_the_audit_log() {
     let Some(w) = world(true).await else { return };
     w.orch.spawn(&w.cfg.callers[0], req("docs-summarizer")).await.unwrap();
