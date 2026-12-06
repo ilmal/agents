@@ -1,0 +1,89 @@
+# Hardened like a rendered agent pod; run.sh fills the __PLACEHOLDERS__ (runtime line empty means runc).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox-probe-__RUN_ID__
+  namespace: agents-exec
+  labels: { agents.ilmal.se/agent: probe-__RUN_ID__ }
+automountServiceAccountToken: false
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-probe-__RUN_ID__
+  namespace: agents-exec
+  labels: { agents.ilmal.se/agent: probe-__RUN_ID__ }
+spec:
+  podSelector:
+    matchLabels: { agents.ilmal.se/agent: probe-__RUN_ID__ }
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: agents-system }
+          podSelector:
+            matchLabels: { app: agents-gateway }
+      ports:
+        - { protocol: TCP, port: 8080 }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sandbox-probe-__RUN_ID__
+  namespace: agents-exec
+  labels: { agents.ilmal.se/agent: probe-__RUN_ID__ }
+spec:
+  __RUNTIME_CLASS_LINE__
+  serviceAccountName: sandbox-probe-__RUN_ID__
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  hostNetwork: false
+  hostPID: false
+  hostIPC: false
+  restartPolicy: Never
+  activeDeadlineSeconds: 180
+  nodeSelector: { kubernetes.io/hostname: __NODE__ }
+  imagePullSecrets: [{ name: regcred }]
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: agent
+      image: __IMAGE__
+      imagePullPolicy: IfNotPresent
+      command: [python3, -I, /probe/sandbox-probe.py]
+      resources:
+        requests: { cpu: 200m, memory: 128Mi }
+        limits: { cpu: 200m, memory: 128Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        privileged: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        capabilities: { drop: [ALL] }
+        seccompProfile: { type: RuntimeDefault }
+      volumeMounts:
+        - { name: tmp, mountPath: /tmp }
+        - { name: gateway-token, mountPath: /var/run/agents, readOnly: true }
+        - { name: probe, mountPath: /probe, readOnly: true }
+  volumes:
+    - name: tmp
+      emptyDir: { sizeLimit: 1Gi }
+    - name: gateway-token
+      projected:
+        sources:
+          - serviceAccountToken: { audience: tool-gateway, expirationSeconds: 600, path: token }
+    - name: probe
+      configMap: { name: sandbox-probe-__RUN_ID__ }
