@@ -87,6 +87,9 @@ pub enum OrchestratorError {
 
 /// Largest follow-up message, in bytes.
 pub const MAX_FOLLOW_UP: usize = 16 * 1024;
+/// How much of a finished pod's log is kept in its transcript.
+const REAP_LOG_LINES: i64 = 200;
+const REAP_LOG_CHARS: usize = 16 * 1024;
 
 fn new_agent_id() -> AgentId {
     AgentId::from_random(rand::random())
@@ -394,6 +397,18 @@ impl Orchestrator {
         let mut n = 0;
         for id in self.store.reapable(after_secs).await? {
             let Ok(agent) = AgentId::new(id.clone()) else { continue };
+            // The pod's log is the agent's only record of its last steps, and
+            // it dies with the pod.
+            match self.spawner.logs(&object_name(&agent), REAP_LOG_LINES).await {
+                Ok(Some(text)) if !text.trim().is_empty() => {
+                    let clipped: String = text.chars().take(REAP_LOG_CHARS).collect();
+                    self.store.add_message(&id, "system", "pod_log", &json!({ "text": clipped, "truncated": text.chars().count() > REAP_LOG_CHARS })).await?;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.store.audit("control", Some(&id), "agent.log_unavailable", json!({ "error": e.to_string() })).await?;
+                }
+            }
             match self.spawner.delete(&object_name(&agent)).await {
                 Ok(()) => {
                     self.store.mark_reaped(&id).await?;

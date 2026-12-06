@@ -9,7 +9,7 @@ use agents_core::render::Rendered;
 use k8s_openapi::api::core::v1::{Pod, ServiceAccount};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::node::v1::RuntimeClass;
-use kube::api::{DeleteParams, ListParams, PostParams};
+use kube::api::{DeleteParams, ListParams, LogParams, PostParams};
 use kube::{Api, Client};
 
 /// Spawner error.
@@ -59,6 +59,23 @@ impl Spawner {
                         Ok(Some(matches!(phase.as_deref(), Some("Failed" | "Succeeded"))))
                     }
                     Err(kube::Error::Api(s)) if s.code == 404 => Ok(Some(true)),
+                    Err(e) => Err(e.into()),
+                }
+            }
+        }
+    }
+
+    /// The tail of the pod's log, or `None` in dry-run mode. Read before the
+    /// pod is deleted, because the kubelet's log goes with it.
+    pub async fn logs(&self, object_name: &str, lines: i64) -> Result<Option<String>, SpawnError> {
+        match self {
+            Self::DryRun => Ok(None),
+            Self::Kube { client, namespace } => {
+                let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+                let log = LogParams { tail_lines: Some(lines), ..LogParams::default() };
+                match pods.logs(object_name, &log).await {
+                    Ok(text) => Ok(Some(text)),
+                    Err(kube::Error::Api(s)) if s.code == 404 => Ok(Some(String::new())),
                     Err(e) => Err(e.into()),
                 }
             }
