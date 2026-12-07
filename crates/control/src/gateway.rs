@@ -457,7 +457,12 @@ async fn heartbeat(_a: AgentCtx) -> Response {
 }
 
 async fn task(a: AgentCtx) -> Response {
-    let tools: Vec<Value> = a.template.tools.iter().map(|t| json!({ "name": t.name, "sensitivity": t.sensitivity })).collect();
+    let tools: Vec<Value> = a
+        .template
+        .tools
+        .iter()
+        .map(|t| json!({ "name": t.name, "sensitivity": t.sensitivity, "arguments": t.arguments }))
+        .collect();
     Json(json!({
         "agent_id": a.id,
         "template": a.template.id,
@@ -720,7 +725,17 @@ async fn execute(g: &Arc<Gateway>, a: &AgentCtx, name: &str, backend: &ToolBacke
                 Ok(r) if r.status().is_success() => {
                     read_capped(r).await.and_then(|b| serde_json::from_slice(&b).map_err(|_| "backend reply was not JSON".into()))
                 }
-                Ok(r) => Err(format!("backend answered {}", r.status().as_u16())),
+                // A refusal has to reach the model as an explanation it can act
+                // on: "backend answered 400" tells it nothing and it will retry
+                // the same call.
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    let detail = read_capped(r).await.unwrap_or_default();
+                    let detail: serde_json::Value = serde_json::from_slice(&detail).unwrap_or_else(|_| {
+                        serde_json::Value::String(String::from_utf8_lossy(&detail).chars().take(300).collect())
+                    });
+                    Err(format!("tool backend refused the call ({status}): {detail}"))
+                }
                 Err(e) => Err(e.to_string()),
             }
         }

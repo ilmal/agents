@@ -101,6 +101,11 @@ pub struct ToolGrant {
     pub name: ToolName,
     /// How sensitive a call to it is.
     pub sensitivity: Level,
+    /// What arguments the tool takes, as one line the model is shown, e.g.
+    /// `{"query": "search terms", "limit": 1-10}`. The gateway still enforces
+    /// the shape; this only tells the model what to send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
 }
 
 /// CPU and memory for the agent container.
