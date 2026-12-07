@@ -75,7 +75,7 @@ impl Spawner {
                 let log = LogParams { tail_lines: Some(lines), ..LogParams::default() };
                 match pods.logs(object_name, &log).await {
                     Ok(text) => Ok(Some(text)),
-                    Err(kube::Error::Api(s)) if s.code == 404 => Ok(Some(String::new())),
+                    Err(e) if is_log_missing(&e) => Ok(Some(String::new())),
                     Err(e) => Err(e.into()),
                 }
             }
@@ -168,6 +168,11 @@ impl Spawner {
             tracing::error!(error = %e, name, "cleanup after failed apply");
         }
     }
+}
+
+/// A pod the API server cannot serve logs for: gone, or never started.
+fn is_log_missing(e: &kube::Error) -> bool {
+    matches!(e, kube::Error::Api(s) if s.code == 404 || s.code == 400)
 }
 
 fn ignore_missing(r: Result<(), kube::Error>) -> Result<(), SpawnError> {

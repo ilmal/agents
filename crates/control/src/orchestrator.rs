@@ -403,12 +403,16 @@ impl Orchestrator {
             // The pod's log is the agent's only record of its last steps, and
             // it dies with the pod.
             match self.spawner.logs(&object_name(&agent), REAP_LOG_LINES).await {
-                Ok(Some(text)) if !text.trim().is_empty() => {
+                Ok(Some(text)) if text.trim().is_empty() => {
+                    tracing::info!(agent = %id, "pod log was empty");
+                }
+                Ok(Some(text)) => {
                     let clipped: String = text.chars().take(REAP_LOG_CHARS).collect();
                     self.store.add_message(&id, "system", "pod_log", &json!({ "text": clipped, "truncated": text.chars().count() > REAP_LOG_CHARS })).await?;
                 }
                 Ok(_) => {}
                 Err(e) => {
+                    tracing::warn!(agent = %id, error = %e, "could not capture the pod log before reaping");
                     self.store.audit("control", Some(&id), "agent.log_unavailable", json!({ "error": e.to_string() })).await?;
                 }
             }
