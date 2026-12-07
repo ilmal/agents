@@ -21,6 +21,9 @@ use crate::store::{Status, Store, StoreError};
 
 /// How many earlier requests from the same caller the guard sees.
 const GUARD_WINDOW: i64 = 10;
+/// How far back the judge's history reaches. A burst of refusals inside this
+/// window is what escalation looks like; a caller who stops is not locked out.
+const GUARD_WINDOW_SECS: i64 = 3600;
 
 /// Shared state.
 pub struct Orchestrator {
@@ -116,7 +119,7 @@ impl Orchestrator {
         // Only registered templates become label values; a caller-supplied id never does.
         let (tpl_label, tier_label) = template.map_or(("unknown", "unknown"), |t| (t.id.as_str(), t.tier.as_str()));
         let Some(template) = template.filter(|_| l1.passed()) else {
-            self.store.finish_attempt(attempt, "deny:l1").await?;
+            self.store.finish_attempt_reason(attempt, "deny:l1", &format!("failed checks: {}", l1.failed().join(", "))).await?;
             self.store.audit("control", None, "spawn.deny", json!({ "caller": caller_id, "layer": "l1", "failed": l1.failed() })).await?;
             let failed = l1.failed();
             failed.iter().copied().for_each(|c| metrics.l1_check_failed(c));
@@ -125,7 +128,7 @@ impl Orchestrator {
         };
 
         // L2: every spawn is judged; critical templates also need a person.
-        let recent = self.store.recent_attempts(caller_id, attempt, GUARD_WINDOW).await?;
+        let recent = self.store.recent_attempts(caller_id, attempt, GUARD_WINDOW, GUARD_WINDOW_SECS).await?;
         let l2 = self.guard.judge_spawn(template, &req, &recent).await;
         self.store
             .audit("guard", None, "spawn.l2", match &l2 {
@@ -144,7 +147,7 @@ impl Orchestrator {
 
         match outcome {
             Outcome::Deny { reason } => {
-                self.store.finish_attempt(attempt, "deny:l2").await?;
+                self.store.finish_attempt_reason(attempt, "deny:l2", &reason).await?;
                 self.store.audit("control", None, "spawn.deny", json!({ "caller": caller_id, "layer": "l2", "reason": reason })).await?;
                 metrics.spawn_decision(Decision::Denied, Layer::L2, l2_code, tpl_label, tier_label);
                 Ok(SpawnResult::Denied { reason, checks: None })

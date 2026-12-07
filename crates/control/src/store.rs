@@ -266,14 +266,36 @@ impl Store {
         Ok(())
     }
 
-    /// The caller's most recent attempts before `before_id`, newest first.
-    pub async fn recent_attempts(&self, caller: &str, before_id: i64, n: i64) -> Result<Vec<serde_json::Value>, StoreError> {
+    /// Record why an attempt was refused, so the judge sees the reason rather
+    /// than only that something was denied.
+    pub async fn finish_attempt_reason(&self, id: i64, outcome: &str, reason: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE spawn_attempts SET outcome = $2, deny_reason = left($3, 500) WHERE id = $1")
+            .bind(id)
+            .bind(outcome)
+            .bind(reason)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The caller's recent attempts before `before_id`, newest first, with the
+    /// reason for any refusal.
+    ///
+    /// A refusal is only recorded after the judge has judged it, so counting
+    /// refusals forever would mean every later attempt of a caller with a few
+    /// denials looked like an escalation, and the window could never drain.
+    /// The window is therefore bounded in time: a burst within minutes is
+    /// what escalation looks like, while a caller who stops is not locked out.
+    pub async fn recent_attempts(&self, caller: &str, before_id: i64, n: i64, within: i64) -> Result<Vec<serde_json::Value>, StoreError> {
         let rows = sqlx::query(
-            "SELECT at, request, outcome FROM spawn_attempts WHERE caller = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
+            "SELECT at, request, outcome, deny_reason FROM spawn_attempts
+             WHERE caller = $1 AND id < $2 AND at > now() - make_interval(secs => $4)
+             ORDER BY id DESC LIMIT $3",
         )
         .bind(caller)
         .bind(before_id)
         .bind(n)
+        .bind(within)
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
@@ -281,9 +303,11 @@ impl Store {
                 let at: OffsetDateTime = r.try_get("at")?;
                 let request: serde_json::Value = r.try_get("request")?;
                 let outcome: Option<String> = r.try_get("outcome")?;
+                let reason: Option<String> = r.try_get("deny_reason")?;
                 Ok(serde_json::json!({
                     "at": at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
                     "request": request,
+                    "deny_reason": reason,
                     "outcome": outcome,
                 }))
             })
