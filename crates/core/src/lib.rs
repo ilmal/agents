@@ -9,5 +9,6 @@ pub mod audit;
 pub mod guard;
 pub mod ids;
 pub mod model;
+pub mod net;
 pub mod policy;
 pub mod render;

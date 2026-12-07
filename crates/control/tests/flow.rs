@@ -148,8 +148,16 @@ async fn world(with_guard: bool) -> Option<World> {
                 &["read:all"],
                 Some(&[]),
             ),
+            caller(
+                "user:dashboard",
+                CallerKind::User,
+                "manage-token",
+                &["spawn:tier<=low", "manage:all", "read:all"],
+                Some(&["docs-summarizer", "refund-reconciler"]),
+            ),
         ],
         reap_after_secs: 600,
+        skills_dir: None,
     };
     let orch = Arc::new(Orchestrator {
         store,
@@ -158,6 +166,7 @@ async fn world(with_guard: bool) -> Option<World> {
         spawner: Spawner::DryRun,
         guard: Guard::new(guard_cfg).unwrap(),
         cluster: ClusterCaps::default(),
+        skills: agents_control::skills::Skills::new(None),
     });
     Some(World { orch, cfg: Arc::new(cfg), judge, db_url })
 }
@@ -199,6 +208,11 @@ async fn finished_agents_are_reaped_once_and_running_ones_never() {
     let Some(w) = world(true).await else { return eprintln!("AGENTS_TEST_PG unset: skipped") };
     let mcp = &w.cfg.callers[1];
     let SpawnResult::Spawned { agent_id: done } = w.orch.spawn(mcp, req("docs-summarizer")).await.unwrap() else { panic!("spawn") };
+    // A running agent well past the start-up grace. In dry-run mode the
+    // spawner can't see pods, and "can't tell" must never read as "gone".
+    let SpawnResult::Spawned { agent_id: live } = w.orch.spawn(mcp, req("docs-summarizer")).await.unwrap() else { panic!("spawn") };
+    let pool = sqlx::PgPool::connect(&w.db_url).await.unwrap();
+    sqlx::query("UPDATE agents SET created_at = now() - interval '1 hour' WHERE id = $1").bind(&live).execute(&pool).await.unwrap();
     assert!(w.orch.store.finish(&done, &serde_json::json!({ "answer": 1 })).await.unwrap());
     assert_eq!(w.orch.reap(3600).await.unwrap(), 0, "not old enough yet");
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -207,9 +221,41 @@ async fn finished_agents_are_reaped_once_and_running_ones_never() {
     assert_eq!(w.orch.reap(0).await.unwrap(), 0, "a reaped agent is not reaped again");
     let row = w.orch.store.agent(&done).await.unwrap().unwrap();
     assert_eq!(row.status, "done", "the row and its result stay");
+    let live_row = w.orch.store.agent(&live).await.unwrap().unwrap();
+    assert_eq!(live_row.status, "running", "an unobservable pod is not a stopped pod");
+    assert!(w.orch.store.reaped_at(&live).await.unwrap().is_none());
     let all = w.orch.store.audit_all().await.unwrap();
     assert_eq!(events(&all).last().map(String::as_str), Some("agent.reaped"));
     agents_core::audit::verify(&all).unwrap();
+}
+
+#[tokio::test]
+async fn manage_all_manages_everyone_but_never_approves_or_widens_a_gate() {
+    let Some(w) = world(true).await else { return eprintln!("AGENTS_TEST_PG unset: skipped") };
+    let (op, mcp, manager) = (&w.cfg.callers[0], &w.cfg.callers[1], &w.cfg.callers[3]);
+    assert!(Orchestrator::sees_all(manager));
+    // Kills an agent someone else spawned.
+    let SpawnResult::Spawned { agent_id: theirs } = w.orch.spawn(mcp, req("docs-summarizer")).await.unwrap() else { panic!() };
+    w.orch.kill(manager, &theirs).await.unwrap();
+    assert_eq!(w.orch.store.agent(&theirs).await.unwrap().unwrap().status, "killed");
+    // Can't approve a parked spawn: that is the human gate.
+    let SpawnResult::Parked { approval_id, .. } = w.orch.spawn(op, req("refund-reconciler")).await.unwrap() else { panic!() };
+    assert!(matches!(w.orch.decide(manager, approval_id, true).await, Err(OrchestratorError::Forbidden(_))));
+    // Its own spawns stay within its tier, even for an allowlisted template.
+    let r = w.orch.spawn(manager, req("refund-reconciler")).await.unwrap();
+    let SpawnResult::Denied { reason, .. } = r else { panic!("tier escalation") };
+    assert!(reason.contains("tier"), "{reason}");
+    // Capabilities the template doesn't grant are refused.
+    let mut wants = req("docs-summarizer");
+    wants.requested_capabilities = vec![agents_core::model::Capability::CodeExec];
+    let SpawnResult::Denied { reason, .. } = w.orch.spawn(manager, wants).await.unwrap() else { panic!("capability escalation") };
+    assert!(reason.contains("capabilities-grantable"), "{reason}");
+    // The same scope on an MCP caller grants nothing beyond its own agents.
+    let mut as_mcp = manager.clone();
+    as_mcp.kind = CallerKind::Mcp;
+    assert!(!Orchestrator::sees_all(&as_mcp));
+    let SpawnResult::Spawned { agent_id: other } = w.orch.spawn(op, req("docs-summarizer")).await.unwrap() else { panic!() };
+    assert!(matches!(w.orch.kill(&as_mcp, &other).await, Err(OrchestratorError::NotFound)));
 }
 
 #[tokio::test]
@@ -349,12 +395,72 @@ async fn api_takes_identity_from_the_token_only() {
 }
 
 #[tokio::test]
+async fn a_spawn_only_mcp_token_sees_and_touches_only_its_own_agents() {
+    let Some(w) = world(true).await else { return };
+    let spawn_only = |id: &str, token: &str| caller(id, CallerKind::Mcp, token, &["spawn:tier<=low"], Some(&["docs-summarizer"]));
+    let mut cfg = (*w.cfg).clone();
+    cfg.callers.extend([spawn_only("mcp:alpha", "alpha-token"), spawn_only("mcp:beta", "beta-token")]);
+    let app = router(AppState { orch: w.orch.clone(), cfg: Arc::new(cfg) });
+    let send = |method: &str, path: &str, token: &str| {
+        let mut b = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}"));
+        let body = if method == "POST" && path == "/v1/spawn" {
+            b = b.header("content-type", "application/json");
+            Body::from(serde_json::json!({"template_id": "docs-summarizer", "task_payload": {"goal": "x"}}).to_string())
+        } else {
+            Body::empty()
+        };
+        b.body(body).unwrap()
+    };
+    let json = |r: axum::response::Response| async move { serde_json::from_slice::<serde_json::Value>(&r.into_body().collect().await.unwrap().to_bytes()).unwrap() };
+
+    let mut started = BTreeMap::new();
+    for (who, token) in [("alpha", "alpha-token"), ("beta", "beta-token"), ("operator", "op-token")] {
+        let r = app.clone().oneshot(send("POST", "/v1/spawn", token)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = json(r).await;
+        assert_eq!(body["result"], "spawned", "{who}: {body}");
+        started.insert(who, body["agent_id"].as_str().unwrap().to_owned());
+    }
+    let listed = |token: &'static str| {
+        let app = app.clone();
+        let req = send("GET", "/v1/agents", token);
+        async move {
+            let r = app.oneshot(req).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let mut ids: Vec<String> = json(r).await.as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_owned()).collect();
+            ids.sort();
+            ids
+        }
+    };
+    // The listing is filtered by who is asking, not by a scope the token lacks.
+    assert_eq!(listed("alpha-token").await, [started["alpha"].clone()]);
+    assert_eq!(listed("beta-token").await, [started["beta"].clone()]);
+    let mut everyone: Vec<String> = started.values().cloned().collect();
+    everyone.sort();
+    assert_eq!(listed("op-token").await, everyone);
+
+    // Another integration's agent is invisible by id too, and cannot be killed.
+    let theirs = format!("/v1/agents/{}", started["beta"]);
+    assert_eq!(app.clone().oneshot(send("GET", &theirs, "alpha-token")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(app.clone().oneshot(send("GET", &theirs, "beta-token")).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(send("POST", &format!("{theirs}/kill"), "alpha-token")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(w.orch.store.agent(&started["beta"]).await.unwrap().unwrap().status, "running");
+
+    // Nothing an operator-only route would show.
+    for path in ["/v1/approvals", "/v1/audit", "/v1/audit/verify"] {
+        assert_eq!(app.clone().oneshot(send("GET", path, "alpha-token")).await.unwrap().status(), StatusCode::FORBIDDEN, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn app_role_cannot_rewrite_the_audit_log() {
     let Some(w) = world(true).await else { return };
     w.orch.spawn(&w.cfg.callers[0], req("docs-summarizer")).await.unwrap();
     let owner = sqlx::PgPool::connect(&w.db_url).await.unwrap();
     let role = format!("app_{:08x}", rand::random::<u32>());
-    let roles = include_str!("../../../deploy/roles.sql").replace("agents_app", &role);
+    // Roles are cluster-wide, so both get a fresh name per run.
+    let backup = format!("backup_{:08x}", rand::random::<u32>());
+    let roles = include_str!("../../../deploy/roles.sql").replace("agents_app", &role).replace("agents_backup", &backup);
     for stmt in roles.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let stmt: String = stmt.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
         if stmt.trim().is_empty() {
@@ -401,9 +507,22 @@ async fn read_all_sees_everything_and_changes_nothing() {
         "/v1/audit",
         "/v1/audit/verify",
         &format!("/v1/agents/{agent_id}"),
+        &format!("/v1/agents/{agent_id}/messages?after=0&limit=10"),
     ] {
         let r = app.clone().oneshot(get(path)).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK, "{path}");
+    }
+    // Can't write into a conversation or end one, over HTTP either.
+    for (path, body) in [
+        (format!("/v1/agents/{agent_id}/messages"), r#"{"content":"hi"}"#),
+        (format!("/v1/agents/{agent_id}/end"), ""),
+    ] {
+        let rq = Request::post(path.as_str())
+            .header("authorization", "Bearer view-token")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(rq).await.unwrap().status(), StatusCode::NOT_FOUND, "{path}");
     }
     // Reads everything, changes nothing.
     assert!(matches!(

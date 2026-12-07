@@ -106,6 +106,30 @@ pub struct AgentRow {
     pub usage: AgentUsage,
 }
 
+/// One transcript row.
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageRow {
+    /// Increasing across all agents; page with `after`.
+    pub seq: i64,
+    /// When the gateway saw it.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// system, user, assistant, tool (as the agent claimed, on `llm_in`), or operator.
+    pub role: String,
+    /// What the gateway recorded; see migration 0004.
+    pub kind: String,
+    /// The message.
+    pub content: serde_json::Value,
+}
+
+/// Roles stored as the agent claims them; anything else is stored as `unknown`.
+const AGENT_ROLES: [&str; 4] = ["system", "user", "assistant", "tool"];
+
+fn history_hash(msgs: &[serde_json::Value]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(serde_json::Value::from(msgs.to_vec()).to_string().as_bytes()))
+}
+
 /// One agent's use of the gateway.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct AgentUsage {
@@ -149,6 +173,7 @@ pub struct ApprovalRow {
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
+    metrics: std::sync::Arc<crate::metrics::Metrics>,
 }
 
 fn now_rfc3339() -> String {
@@ -187,7 +212,13 @@ impl Store {
                 Some(_) => {}
             }
         }
-        Ok(Self { pool })
+        Ok(Self { pool, metrics: std::sync::Arc::default() })
+    }
+
+    /// This process's metrics, shared by every clone of the store.
+    #[must_use]
+    pub fn metrics(&self) -> &std::sync::Arc<crate::metrics::Metrics> {
+        &self.metrics
     }
 
     /// Apply pending migrations. Run with the database owner's URL.
@@ -262,6 +293,12 @@ impl Store {
     /// Append to the audit chain. Serialized with an advisory lock so two
     /// writers can't fork the chain.
     pub async fn audit(&self, source: &str, agent: Option<&str>, event: &str, detail: serde_json::Value) -> Result<Entry, StoreError> {
+        let r = self.append_audit(source, agent, event, detail).await;
+        self.metrics.audit_write(source, r.is_ok());
+        r
+    }
+
+    async fn append_audit(&self, source: &str, agent: Option<&str>, event: &str, detail: serde_json::Value) -> Result<Entry, StoreError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(AUDIT_LOCK).execute(&mut *tx).await?;
         let last = sqlx::query("SELECT seq, at, source, agent, event, detail, prev, hash FROM audit ORDER BY seq DESC LIMIT 1")
@@ -300,6 +337,24 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_entry).collect()
+    }
+
+    /// The newest `limit` audit entries, oldest first. The caller passes the
+    /// last seq it already has; nothing newer means an empty vector, which is
+    /// how the dashboard tells "no new rows" from "a page of old ones".
+    pub async fn audit_tail(&self, before: Option<i64>, limit: i64) -> Result<Vec<Entry>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT seq, at, source, agent, event, detail, prev, hash FROM audit
+             WHERE ($1::bigint IS NULL OR seq < $1)
+             ORDER BY seq DESC LIMIT $2",
+        )
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: Vec<Entry> = rows.iter().map(row_to_entry).collect::<Result<_, _>>()?;
+        out.reverse();
+        Ok(out)
     }
 
     /// The whole chain, for verification.
@@ -454,14 +509,21 @@ impl Store {
         outcome: &str,
         approval: Option<i64>,
     ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT INTO tool_calls (agent_id, tool, args, outcome, approval_id) VALUES ($1,$2,$3,$4,$5)")
             .bind(agent)
             .bind(tool)
             .bind(args)
             .bind(outcome)
             .bind(approval)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("INSERT INTO messages (agent_id, role, kind, content) VALUES ($1, 'tool', 'tool_call', $2)")
+            .bind(agent)
+            .bind(serde_json::json!({ "tool": tool, "arguments": args, "outcome": outcome, "approval_id": approval }))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -620,16 +682,123 @@ impl Store {
         Ok(r.flatten())
     }
 
+    /// Append a transcript row; returns its `seq`.
+    pub async fn add_message(&self, agent: &str, role: &str, kind: &str, content: &serde_json::Value) -> Result<i64, StoreError> {
+        Ok(sqlx::query_scalar("INSERT INTO messages (agent_id, role, kind, content) VALUES ($1, $2, $3, $4) RETURNING seq")
+            .bind(agent)
+            .bind(role)
+            .bind(kind)
+            .bind(content)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// Transcript rows after `after`, oldest first, optionally only some kinds.
+    pub async fn messages(&self, agent: &str, after: i64, limit: i64, kinds: Option<&[&str]>) -> Result<Vec<MessageRow>, StoreError> {
+        let kinds: Option<Vec<String>> = kinds.map(|k| k.iter().map(|&x| x.to_owned()).collect());
+        let rows = sqlx::query(
+            "SELECT seq, at, role, kind, content FROM messages
+             WHERE agent_id = $1 AND seq > $2 AND ($4::text[] IS NULL OR kind = ANY($4))
+             ORDER BY seq LIMIT $3",
+        )
+        .bind(agent)
+        .bind(after)
+        .bind(limit)
+        .bind(kinds)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(MessageRow {
+                    seq: r.try_get("seq")?,
+                    at: r.try_get("at")?,
+                    role: r.try_get("role")?,
+                    kind: r.try_get("kind")?,
+                    content: r.try_get("content")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Store the part of a model request's message history not stored yet.
+    /// Agents resend their whole history each call; when the stored part is
+    /// a prefix of the new request only the tail is new. Anything else is a
+    /// rewrite of history, stored whole with `rewrite: true` so it shows.
+    pub async fn record_llm_input(&self, agent: &str, msgs: &[serde_json::Value]) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let prev = sqlx::query("SELECT msg_count, msg_hash FROM llm_usage WHERE agent_id = $1 FOR UPDATE")
+            .bind(agent)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let (count, hash): (i32, String) = match prev {
+            Some(r) => (r.try_get("msg_count")?, r.try_get("msg_hash")?),
+            None => (0, String::new()),
+        };
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        let fresh = match msgs.get(..count) {
+            Some(_) if count == 0 => Some(msgs),
+            Some(prefix) if history_hash(prefix) == hash => msgs.get(count..),
+            _ => None,
+        };
+        let insert = "INSERT INTO messages (agent_id, role, kind, content) VALUES ($1, $2, 'llm_in', $3)";
+        if let Some(tail) = fresh {
+            for m in tail {
+                let claimed = m.get("role").and_then(serde_json::Value::as_str).unwrap_or_default();
+                let role = AGENT_ROLES.iter().find(|&&r| r == claimed).copied().unwrap_or("unknown");
+                sqlx::query(insert).bind(agent).bind(role).bind(m).execute(&mut *tx).await?;
+            }
+        } else {
+            let whole = serde_json::json!({ "rewrite": true, "messages": msgs });
+            sqlx::query(insert).bind(agent).bind("unknown").bind(whole).execute(&mut *tx).await?;
+        }
+        sqlx::query(
+            "INSERT INTO llm_usage (agent_id, msg_count, msg_hash) VALUES ($1, $2, $3)
+             ON CONFLICT (agent_id) DO UPDATE SET msg_count = $2, msg_hash = $3",
+        )
+        .bind(agent)
+        .bind(i32::try_from(msgs.len()).unwrap_or(i32::MAX))
+        .bind(history_hash(msgs))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// An interactive agent's latest answer, while it keeps running.
+    pub async fn set_answer(&self, agent: &str, answer: &serde_json::Value) -> Result<bool, StoreError> {
+        let n = sqlx::query("UPDATE agents SET result = $2, updated_at = now() WHERE id = $1 AND status = 'running'")
+            .bind(agent)
+            .bind(answer)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n == 1)
+    }
+
     /// Agents that finished more than `after_secs` ago and still have objects
     /// in the cluster.
     pub async fn reapable(&self, after_secs: u32) -> Result<Vec<String>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id FROM agents WHERE status = 'done' AND reaped_at IS NULL
-               AND finished_at < now() - ($1::float8 * interval '1 second') ORDER BY finished_at LIMIT 100",
+            // Any agent whose pod has stopped is reclaimable: `done` never
+            // sets a kill switch, but `failed` and `killed` leave the pod and
+            // its skill ConfigMap behind forever if only `done` is swept.
+            "SELECT id FROM agents
+               WHERE status IN ('done', 'failed', 'killed') AND reaped_at IS NULL
+                 AND COALESCE(finished_at, updated_at) < now() - ($1::float8 * interval '1 second')
+               ORDER BY COALESCE(finished_at, updated_at) LIMIT 100",
         )
         .bind(f64::from(after_secs))
         .fetch_all(&self.pool)
         .await?;
+        rows.iter().map(|r| r.try_get("id").map_err(StoreError::from)).collect()
+    }
+
+    /// Agents still marked running, so the reaper can check whether their pod
+    /// has actually exited.
+    pub async fn running_ids(&self) -> Result<Vec<String>, StoreError> {
+        let rows = sqlx::query("SELECT id FROM agents WHERE status = 'running' AND reaped_at IS NULL LIMIT 200")
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter().map(|r| r.try_get("id").map_err(StoreError::from)).collect()
     }
 
@@ -667,6 +836,35 @@ impl Store {
         rows.iter()
             .map(|r| Ok((r.try_get("id")?, r.try_get("last_heartbeat")?)))
             .collect()
+    }
+}
+
+impl Store {
+    /// What the scrape reports from the database: agents by status, stalled
+    /// agents, open approvals and the audit log's size. Counts only; nothing
+    /// per agent leaves this function.
+    pub async fn metrics_snapshot(&self) -> Result<crate::metrics::StoreSnapshot, StoreError> {
+        let mut snap = crate::metrics::StoreSnapshot::default();
+        let by_status = sqlx::query("SELECT status, count(*) AS n FROM agents GROUP BY status").fetch_all(&self.pool).await?;
+        for r in &by_status {
+            snap.agents_by_status.insert(r.try_get("status")?, r.try_get("n")?);
+        }
+        snap.stalled = sqlx::query_scalar("SELECT count(*) FROM agents WHERE status = 'running' AND stall_alerted_at IS NOT NULL")
+            .fetch_one(&self.pool)
+            .await?;
+        let pending = sqlx::query(
+            "SELECT kind, count(*) AS n, COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::float8 AS oldest
+             FROM approvals WHERE decided_at IS NULL GROUP BY kind",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for r in &pending {
+            snap.pending.insert(r.try_get("kind")?, (r.try_get("n")?, r.try_get("oldest")?));
+        }
+        let audit = sqlx::query("SELECT count(*) AS n, COALESCE(max(seq), -1) AS head FROM audit").fetch_one(&self.pool).await?;
+        snap.audit_entries = audit.try_get("n")?;
+        snap.audit_head = audit.try_get("head")?;
+        Ok(snap)
     }
 }
 

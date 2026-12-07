@@ -7,10 +7,14 @@ use std::sync::Arc;
 use agents_control::api::{router, AppState};
 use agents_control::config::{load_templates, Config, SpawnerMode};
 use agents_control::guard_client::Guard;
+use agents_control::metrics::verify_audit_loop;
 use agents_control::orchestrator::Orchestrator;
 use agents_control::spawner::Spawner;
 use agents_control::store::Store;
 use agents_core::policy::ClusterCaps;
+
+/// How often the whole audit chain is re-verified (and its result exported).
+const AUDIT_VERIFY_EVERY: std::time::Duration = std::time::Duration::from_mins(30);
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -25,6 +29,12 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// True when a skills root is configured but not there: worth a warning, not a
+/// failure, because templates that need no skills still work.
+fn skills_root_missing(cfg: &Config) -> bool {
+    cfg.skills_dir.as_ref().is_some_and(|p| !p.exists())
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -52,7 +62,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         SpawnerMode::DryRun => Spawner::DryRun,
     };
     let cluster = ClusterCaps { runtime_classes: spawner.runtime_classes().await? };
-    let guard = Guard::new(cfg.guard.clone())?;
+    let guard = Guard::new(cfg.guard.clone())?.with_metrics(store.metrics().clone());
     if !guard.configured() {
         tracing::warn!("no guard configured: every spawn will be denied at L2 (fail closed)");
     }
@@ -64,14 +74,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "starting"
     );
 
-    let orch = Arc::new(Orchestrator { store, templates, render: cfg.render.clone(), spawner, guard, cluster });
+    let skills = agents_control::skills::Skills::new(cfg.skills_dir.clone());
+    if skills_root_missing(&cfg) {
+        tracing::warn!("skills_dir is set but missing; any template that asks for a skill will fail to launch");
+    }
+    let orch = Arc::new(Orchestrator { store, templates, render: cfg.render.clone(), spawner, guard, cluster, skills });
     let bind = cfg.bind.clone();
+    orch.store.metrics().set_process_info("control");
+    tokio::spawn(verify_audit_loop(orch.store.clone(), AUDIT_VERIFY_EVERY));
     let (reaper, reap_after) = (orch.clone(), cfg.reap_after_secs);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
-            match reaper.reap(reap_after).await {
+            let swept = reaper.reap(reap_after).await;
+            reaper.store.metrics().reaper_sweep(swept.is_ok());
+            match swept {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(reaped = n, "deleted finished agents' objects"),
                 Err(e) => tracing::warn!(error = %e, "reap sweep failed"),

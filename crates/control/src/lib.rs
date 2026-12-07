@@ -7,6 +7,8 @@ pub mod api;
 pub mod config;
 pub mod gateway;
 pub mod guard_client;
+pub mod metrics;
 pub mod orchestrator;
+pub mod skills;
 pub mod spawner;
 pub mod store;

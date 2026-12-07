@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::{CallerConfig, Config};
+use crate::metrics::{exposition, track_http, HttpTracker};
 use crate::orchestrator::{Orchestrator, OrchestratorError};
 
 /// App state.
@@ -70,18 +71,51 @@ impl IntoResponse for OrchestratorError {
 
 /// Build the router.
 pub fn router(state: AppState) -> Router {
+    let tracker = HttpTracker { metrics: state.orch.store.metrics().clone(), service: "control" };
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/metrics", get(metrics))
         .route("/v1/templates", get(templates))
         .route("/v1/spawn", post(spawn))
         .route("/v1/agents", get(agents))
         .route("/v1/agents/{id}", get(agent))
         .route("/v1/agents/{id}/kill", post(kill))
+        .route("/v1/agents/{id}/messages", get(messages).post(post_message))
+        .route("/v1/agents/{id}/end", post(end))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}", post(decide))
         .route("/v1/audit", get(audit_page))
         .route("/v1/audit/verify", get(audit_verify))
+        .route_layer(axum::middleware::from_fn_with_state(tracker, track_http))
+        .fallback(unmatched)
         .with_state(state)
+}
+
+async fn unmatched(State(s): State<AppState>, req: axum::extract::Request) -> StatusCode {
+    s.orch.store.metrics().http_unmatched("control", req.method().as_str());
+    StatusCode::NOT_FOUND
+}
+
+/// Whether a caller may read the metrics: `read:all`, and never an MCP caller.
+#[must_use]
+pub fn may_scrape(c: &CallerConfig) -> bool {
+    c.kind != CallerKind::Mcp && c.scopes.contains(&agents_core::model::Scope::ReadAll)
+}
+
+/// Prometheus scrape: the in-process counters plus what the database says now.
+async fn metrics(State(s): State<AppState>, Caller(c): Caller) -> Response {
+    if !may_scrape(&c) {
+        return OrchestratorError::Forbidden("metrics need read:all").into_response();
+    }
+    let m = s.orch.store.metrics();
+    match s.orch.store.metrics_snapshot().await {
+        Ok(snap) => m.apply_snapshot(&snap),
+        Err(e) => {
+            tracing::warn!(error = %e, "metrics snapshot");
+            m.store_down();
+        }
+    }
+    exposition(m.render())
 }
 
 async fn templates(State(s): State<AppState>, Caller(c): Caller) -> Response {
@@ -144,7 +178,54 @@ async fn agent(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<Stri
         Err(e) => return OrchestratorError::from(e).into_response(),
     };
     let trail = s.orch.store.audit_page(-1, 1000, Some(&id)).await.unwrap_or_default();
-    Json(json!({ "agent": row, "audit": trail })).into_response()
+    let result = s.orch.store.result(&id).await.unwrap_or_default();
+    let interactive = s.orch.interactive(&row);
+    Json(json!({ "agent": row, "audit": trail, "result": result, "interactive": interactive })).into_response()
+}
+
+#[derive(Deserialize)]
+struct MessagesQuery {
+    #[serde(default)]
+    after: i64,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// The transcript, oldest first; page with `after` = the last `seq` seen.
+async fn messages(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<String>, Query(q): Query<MessagesQuery>) -> Response {
+    match s.orch.store.agent(&id).await {
+        Ok(Some(r)) if Orchestrator::sees_all(&c) || r.caller == c.id.as_str() => {}
+        Ok(_) => return OrchestratorError::NotFound.into_response(),
+        Err(e) => return OrchestratorError::from(e).into_response(),
+    }
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    match s.orch.store.messages(&id, q.after, limit, None).await {
+        Ok(v) => {
+            let next = (i64::try_from(v.len()).unwrap_or(0) == limit).then(|| v.last().map(|m| m.seq)).flatten();
+            Json(json!({ "messages": v, "next": next })).into_response()
+        }
+        Err(e) => OrchestratorError::from(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageBody {
+    content: String,
+}
+
+async fn post_message(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<String>, Json(b): Json<MessageBody>) -> Response {
+    match s.orch.post_message(&c, &id, &b.content).await {
+        Ok(seq) => (StatusCode::ACCEPTED, Json(json!({ "seq": seq }))).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn end(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<String>) -> Response {
+    match s.orch.request_end(&c, &id).await {
+        Ok(seq) => (StatusCode::ACCEPTED, Json(json!({ "seq": seq }))).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn kill(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<String>) -> Response {
@@ -185,6 +266,11 @@ async fn decide(State(s): State<AppState>, Caller(c): Caller, Path(id): Path<i64
 struct AuditQuery {
     #[serde(default = "minus_one")]
     after: i64,
+    /// Newest-first tail: return rows with `seq` below this (or the newest
+    /// page when absent), oldest first. Used by the dashboard, which cannot
+    /// start from seq 0 once the log is longer than one page.
+    #[serde(default)]
+    before: Option<i64>,
     #[serde(default = "page")]
     limit: i64,
 }
@@ -199,7 +285,13 @@ async fn audit_page(State(s): State<AppState>, Caller(c): Caller, Query(q): Quer
     if !Orchestrator::sees_all(&c) {
         return OrchestratorError::Forbidden("audit log is for operators").into_response();
     }
-    match s.orch.store.audit_page(q.after, q.limit.clamp(1, 1000), None).await {
+    let limit = q.limit.clamp(1, 1000);
+    let result = if q.before.is_some() || q.after < 0 {
+        s.orch.store.audit_tail(q.before, limit).await
+    } else {
+        s.orch.store.audit_page(q.after, limit, None).await
+    };
+    match result {
         Ok(v) => Json(v).into_response(),
         Err(e) => OrchestratorError::from(e).into_response(),
     }
@@ -212,7 +304,9 @@ async fn audit_verify(State(s): State<AppState>, Caller(c): Caller) -> Response 
     match s.orch.store.audit_all().await {
         Ok(v) => {
             let head = v.last().map(|e| e.hash.clone());
-            match audit::verify(&v) {
+            let verdict = audit::verify(&v);
+            s.orch.store.metrics().audit_verified(verdict.is_ok(), v.len());
+            match verdict {
                 Ok(()) => Json(json!({ "ok": true, "entries": v.len(), "head": head })).into_response(),
                 Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
             }

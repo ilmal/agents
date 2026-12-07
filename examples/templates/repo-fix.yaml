@@ -8,7 +8,7 @@ purpose: Reproduce and fix one reported bug, then open a pull request for review
 image: registry.example/agents/runner:0.1.0
 runtime: { kind: sandboxed, runtime_class: gvisor }
 skills: [code-review]
-egress: [llm-api, tool-gateway]
+egress: [tool-gateway]
 tools:
   - { name: git-read, sensitivity: low }
   - { name: open-pull-request, sensitivity: high }

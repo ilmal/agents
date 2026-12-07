@@ -21,6 +21,10 @@ pub struct Config {
     pub database_url_file: PathBuf,
     /// Directory of `*.yaml` templates.
     pub templates_dir: PathBuf,
+    /// Root of the skills checkout (a pinned commit). Unset: any template that
+    /// asks for a skill fails to launch, rather than starting without it.
+    #[serde(default)]
+    pub skills_dir: Option<PathBuf>,
     /// How agent objects are rendered.
     pub render: RenderConfig,
     /// `kube` applies to the cluster; `dry-run` only logs the objects.
@@ -125,6 +129,7 @@ impl Config {
             if !seen.insert(c.token_sha256.to_ascii_lowercase()) {
                 return Err(ConfigError::Caller(c.id.to_string(), "token hash is shared with another caller"));
             }
+            check_mcp_caller(c)?;
         }
         Ok(cfg)
     }
@@ -135,6 +140,23 @@ impl Config {
         let h = hex::encode(Sha256::digest(token.as_bytes()));
         self.callers.iter().find(|c| constant_eq(c.token_sha256.to_ascii_lowercase().as_bytes(), h.as_bytes()))
     }
+}
+
+/// An MCP integration is machine-driven, so a leaked token must not be an
+/// operator: it may never hold `spawn:*`, `approve:*` or `manage:all`. The id
+/// counts as much as the declared kind, so a caller named `mcp:…` cannot
+/// escape the rule by claiming to be a user.
+fn check_mcp_caller(c: &CallerConfig) -> Result<(), ConfigError> {
+    let named_mcp = c.id.as_str().starts_with("mcp:");
+    if named_mcp && c.kind != CallerKind::Mcp {
+        return Err(ConfigError::Caller(c.id.to_string(), "an id starting with mcp: must have kind mcp"));
+    }
+    if (named_mcp || c.kind == CallerKind::Mcp)
+        && c.scopes.iter().any(|s| matches!(s, Scope::SpawnAny | Scope::ApproveUpTo(_) | Scope::ManageAll))
+    {
+        return Err(ConfigError::Caller(c.id.to_string(), "MCP callers may not hold spawn:*, approve:* or manage:all"));
+    }
+    Ok(())
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {

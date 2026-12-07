@@ -9,7 +9,7 @@ use agents_core::render::Rendered;
 use k8s_openapi::api::core::v1::{Pod, ServiceAccount};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::node::v1::RuntimeClass;
-use kube::api::{DeleteParams, ListParams, PostParams};
+use kube::api::{DeleteParams, ListParams, LogParams, PostParams};
 use kube::{Api, Client};
 
 /// Spawner error.
@@ -38,6 +38,48 @@ impl Spawner {
     /// Connect with in-cluster (or kubeconfig) credentials.
     pub async fn kube(namespace: String) -> Result<Self, SpawnError> {
         Ok(Self::Kube { client: Client::try_default().await?, namespace })
+    }
+
+    /// Whether the agent's pod has stopped for good: deleted, or terminated.
+    ///
+    /// Pods run with `restartPolicy: Never`, so a runner that crashes leaves
+    /// its pod behind in phase `Failed` rather than disappearing. A pod that
+    /// exits without posting a result would leave its agent `running` forever,
+    /// because nothing else notices; the reaper uses this to find those.
+    /// `None` means "can't tell" (dry-run mode), which must never be read as
+    /// "gone".
+    pub async fn pod_stopped(&self, object_name: &str) -> Result<Option<bool>, SpawnError> {
+        match self {
+            Self::DryRun => Ok(None),
+            Self::Kube { client, namespace } => {
+                let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+                match pods.get(object_name).await {
+                    Ok(p) => {
+                        let phase = p.status.and_then(|s| s.phase);
+                        Ok(Some(matches!(phase.as_deref(), Some("Failed" | "Succeeded"))))
+                    }
+                    Err(kube::Error::Api(s)) if s.code == 404 => Ok(Some(true)),
+                    Err(e) => Err(e.into()),
+                }
+            }
+        }
+    }
+
+    /// The tail of the pod's log, or `None` in dry-run mode. Read before the
+    /// pod is deleted, because the kubelet's log goes with it.
+    pub async fn logs(&self, object_name: &str, lines: i64) -> Result<Option<String>, SpawnError> {
+        match self {
+            Self::DryRun => Ok(None),
+            Self::Kube { client, namespace } => {
+                let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+                let log = LogParams { tail_lines: Some(lines), ..LogParams::default() };
+                match pods.logs(object_name, &log).await {
+                    Ok(text) => Ok(Some(text)),
+                    Err(kube::Error::Api(s)) if s.code == 404 => Ok(Some(String::new())),
+                    Err(e) => Err(e.into()),
+                }
+            }
+        }
     }
 
     /// `RuntimeClass` names that exist. Empty in dry-run mode, so code
@@ -72,6 +114,14 @@ impl Spawner {
                 let sa: Api<ServiceAccount> = Api::namespaced(client.clone(), namespace);
                 let pod: Api<Pod> = Api::namespaced(client.clone(), namespace);
                 np.create(&pp, &r.network_policy).await?;
+                if let Some(cm) = &r.skills {
+                    let cms: Api<k8s_openapi::api::core::v1::ConfigMap> =
+                        Api::namespaced(client.clone(), namespace);
+                    if let Err(e) = cms.create(&pp, cm).await {
+                        self.cleanup(r).await;
+                        return Err(e.into());
+                    }
+                }
                 if let Err(e) = sa.create(&pp, &r.service_account).await {
                     self.cleanup(r).await;
                     return Err(e.into());
@@ -101,6 +151,11 @@ impl Spawner {
                 ignore_missing(pod.delete(object_name, &dp).await.map(|_| ()))?;
                 ignore_missing(sa.delete(object_name, &dp).await.map(|_| ()))?;
                 ignore_missing(np.delete(object_name, &dp).await.map(|_| ()))?;
+                // The skill bundle carries the agent's name; a missing one is
+                // fine for templates that asked for no skills.
+                let cms: Api<k8s_openapi::api::core::v1::ConfigMap> =
+                    Api::namespaced(client.clone(), namespace);
+                ignore_missing(cms.delete(object_name, &dp).await.map(|_| ()))?;
                 Ok(())
             }
         }

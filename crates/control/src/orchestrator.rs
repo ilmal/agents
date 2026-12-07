@@ -15,6 +15,7 @@ use serde_json::json;
 
 use crate::config::CallerConfig;
 use crate::guard_client::Guard;
+use crate::metrics::{classify_l2, reason, Decision, Layer};
 use crate::spawner::Spawner;
 use crate::store::{Status, Store, StoreError};
 
@@ -35,6 +36,8 @@ pub struct Orchestrator {
     pub guard: Guard,
     /// What the cluster supports, read at startup.
     pub cluster: ClusterCaps,
+    /// Where template skills are read from.
+    pub skills: crate::skills::Skills,
 }
 
 /// Result of a spawn attempt, returned to the caller.
@@ -82,6 +85,12 @@ pub enum OrchestratorError {
     Conflict(&'static str),
 }
 
+/// Largest follow-up message, in bytes.
+pub const MAX_FOLLOW_UP: usize = 16 * 1024;
+/// How much of a finished pod's log is kept in its transcript.
+const REAP_LOG_LINES: i64 = 200;
+const REAP_LOG_CHARS: usize = 16 * 1024;
+
 fn new_agent_id() -> AgentId {
     AgentId::from_random(rand::random())
 }
@@ -103,9 +112,15 @@ impl Orchestrator {
         self.store
             .audit("control", None, "spawn.l1", json!({ "caller": caller_id, "template": req.template_id, "passed": l1.passed(), "checks": l1.checks }))
             .await?;
+        let metrics = self.store.metrics();
+        // Only registered templates become label values; a caller-supplied id never does.
+        let (tpl_label, tier_label) = template.map_or(("unknown", "unknown"), |t| (t.id.as_str(), t.tier.as_str()));
         let Some(template) = template.filter(|_| l1.passed()) else {
             self.store.finish_attempt(attempt, "deny:l1").await?;
             self.store.audit("control", None, "spawn.deny", json!({ "caller": caller_id, "layer": "l1", "failed": l1.failed() })).await?;
+            let failed = l1.failed();
+            failed.iter().copied().for_each(|c| metrics.l1_check_failed(c));
+            metrics.spawn_decision(Decision::Denied, Layer::L1, failed.first().copied().unwrap_or(reason::L1_UNKNOWN), tpl_label, tier_label);
             return Ok(SpawnResult::Denied { reason: format!("L1: {}", l1.failed().join(", ")), checks: Some(l1) });
         };
 
@@ -120,6 +135,7 @@ impl Orchestrator {
             .await?;
         let level = template.tier.max(Level::High);
         let level = if template.tier == Level::Critical { Level::Critical } else { level };
+        let l2_code = classify_l2(&l2);
         let outcome = combine(true, level, Some(l2));
 
         let granted: BTreeSet<Capability> = req.requested_capabilities.iter().copied().collect();
@@ -130,6 +146,7 @@ impl Orchestrator {
             Outcome::Deny { reason } => {
                 self.store.finish_attempt(attempt, "deny:l2").await?;
                 self.store.audit("control", None, "spawn.deny", json!({ "caller": caller_id, "layer": "l2", "reason": reason })).await?;
+                metrics.spawn_decision(Decision::Denied, Layer::L2, l2_code, tpl_label, tier_label);
                 Ok(SpawnResult::Denied { reason, checks: None })
             }
             Outcome::Park { reason } => {
@@ -138,11 +155,13 @@ impl Orchestrator {
                     .insert_agent(agent.as_str(), template.id.as_str(), template.version, template.tier.as_str(), caller_id, Status::Parked, &req_json, &granted_s, caller.policy.max_running)
                     .await?
                 {
-                    return self.lost_race(attempt, caller_id).await;
+                    return self.lost_race(attempt, caller_id, tpl_label, tier_label).await;
                 }
                 let approval = self.store.insert_approval(agent.as_str(), "spawn", None, &req_json, template.tier.as_str(), &reason).await?;
                 self.store.finish_attempt(attempt, "park").await?;
                 self.store.audit("control", Some(agent.as_str()), "spawn.park", json!({ "approval": approval, "reason": reason })).await?;
+                let (layer, code) = if l2_code == reason::L2_ESCALATE { (Layer::L2, l2_code) } else { (Layer::Approval, reason::NEEDS_PERSON) };
+                metrics.spawn_decision(Decision::Parked, layer, code, tpl_label, tier_label);
                 Ok(SpawnResult::Parked { agent_id: agent.to_string(), approval_id: approval, reason })
             }
             Outcome::Allow => {
@@ -151,10 +170,11 @@ impl Orchestrator {
                     .insert_agent(agent.as_str(), template.id.as_str(), template.version, template.tier.as_str(), caller_id, Status::Starting, &req_json, &granted_s, caller.policy.max_running)
                     .await?
                 {
-                    return self.lost_race(attempt, caller_id).await;
+                    return self.lost_race(attempt, caller_id, tpl_label, tier_label).await;
                 }
                 self.store.finish_attempt(attempt, "allow").await?;
                 self.store.audit("control", Some(agent.as_str()), "spawn.allow", json!({ "template": template.id, "version": template.version, "granted": granted_s })).await?;
+                metrics.spawn_decision(Decision::Allowed, Layer::L2, reason::OK, tpl_label, tier_label);
                 self.launch(template, &agent, &granted).await?;
                 Ok(SpawnResult::Spawned { agent_id: agent.to_string() })
             }
@@ -162,22 +182,46 @@ impl Orchestrator {
     }
 
     /// Another spawn from the same caller took the last slot while L2 ran.
-    async fn lost_race(&self, attempt: i64, caller_id: &str) -> Result<SpawnResult, OrchestratorError> {
+    async fn lost_race(&self, attempt: i64, caller_id: &str, template: &str, tier: &str) -> Result<SpawnResult, OrchestratorError> {
         self.store.finish_attempt(attempt, "deny:concurrency").await?;
         self.store.audit("control", None, "spawn.deny", json!({ "caller": caller_id, "layer": "l1", "failed": ["concurrency-limit"], "note": "rechecked at insert" })).await?;
+        let m = self.store.metrics();
+        m.l1_check_failed("concurrency-limit");
+        m.spawn_decision(Decision::Denied, Layer::L1, "concurrency-limit", template, tier);
         Ok(SpawnResult::Denied { reason: "L1: concurrency-limit".into(), checks: None })
     }
 
     /// Render and apply; records the result.
     async fn launch(&self, template: &Template, agent: &AgentId, granted: &BTreeSet<Capability>) -> Result<(), OrchestratorError> {
-        let rendered = match render(template, agent, granted, &self.render) {
+        let mut rendered = match render(template, agent, granted, &self.render) {
             Ok(r) => r,
             Err(e) => {
                 self.store.transition(agent.as_str(), &[Status::Starting], Status::Failed).await?;
                 self.store.audit("control", Some(agent.as_str()), "agent.render_failed", json!({ "error": e.to_string() })).await?;
+                self.store.metrics().launch_failed("render");
                 return Ok(());
             }
         };
+        // Skills come from the control plane, never from the pod: read each
+        // allowlisted skill's text and hand it over as a read-only ConfigMap.
+        // A template asking for a skill that cannot be read fails the launch
+        // rather than starting an agent with a partial skill set.
+        if let Some(files) = self.skills.load(template).await {
+            if let Some(mut cm) = agents_core::render::skill_bundle(agent, template, &files) {
+                cm.metadata.namespace = Some(self.render.namespace.clone());
+                rendered.skills = Some(cm);
+            } else if !template.skills.is_empty() {
+                self.store.transition(agent.as_str(), &[Status::Starting], Status::Failed).await?;
+                self.store.audit(
+                    "control",
+                    Some(agent.as_str()),
+                    "agent.skills_unavailable",
+                    json!({ "skills": template.skills.iter().map(ToString::to_string).collect::<Vec<_>>() }),
+                ).await?;
+                self.store.metrics().launch_failed("skills");
+                return Ok(());
+            }
+        }
         match self.spawner.apply(&rendered).await {
             Ok(()) => {
                 self.store.transition(agent.as_str(), &[Status::Starting], Status::Running).await?;
@@ -186,6 +230,7 @@ impl Orchestrator {
             Err(e) => {
                 self.store.transition(agent.as_str(), &[Status::Starting], Status::Failed).await?;
                 self.store.audit("control", Some(agent.as_str()), "agent.apply_failed", json!({ "error": e.to_string() })).await?;
+                self.store.metrics().launch_failed("apply");
             }
         }
         Ok(())
@@ -205,12 +250,15 @@ impl Orchestrator {
         self.store
             .audit("operator", Some(&decided.agent_id), if approve { "approval.approve" } else { "approval.deny" }, json!({ "approval": approval_id, "by": who.id }))
             .await?;
+        let waited = (time::OffsetDateTime::now_utc() - decided.created_at).as_seconds_f64();
+        self.store.metrics().approval_decided(&decided.kind, &decided.level, approve, waited);
 
         if decided.kind != "spawn" {
             return Ok(decided.decision.unwrap_or_default());
         }
         if !approve {
             self.store.transition(&decided.agent_id, &[Status::Parked], Status::Denied).await?;
+            self.approval_spawn_decision(Decision::Denied, reason::OPERATOR_DENIED, &decided.agent_id, &decided.level).await;
             return Ok("denied".into());
         }
         let row = self.store.agent(&decided.agent_id).await?.ok_or(OrchestratorError::NotFound)?;
@@ -220,6 +268,7 @@ impl Orchestrator {
             // The template changed while parked: the approval was for a grant that no longer exists.
             self.store.transition(&row.id, &[Status::Parked], Status::Failed).await?;
             self.store.audit("control", Some(&row.id), "spawn.stale_template", json!({ "parked_version": row.template_version, "current": template.version })).await?;
+            self.approval_spawn_decision(Decision::Denied, reason::STALE_TEMPLATE, &row.id, &decided.level).await;
             return Err(OrchestratorError::Conflict("template changed since the spawn was parked"));
         }
         if !self.store.transition(&row.id, &[Status::Parked], Status::Starting).await? {
@@ -232,43 +281,144 @@ impl Orchestrator {
             .filter_map(|g| serde_json::from_value(serde_json::Value::String(g.clone())).ok())
             .collect();
         self.launch(template, &agent, &granted).await?;
+        self.approval_spawn_decision(Decision::Allowed, reason::APPROVED, &row.id, &decided.level).await;
         Ok("approved".into())
+    }
+
+    /// Count a person's decision on a parked spawn.
+    async fn approval_spawn_decision(&self, d: Decision, why: &'static str, agent_id: &str, tier: &str) {
+        let row = self.store.agent(agent_id).await.ok().flatten();
+        let template = row
+            .and_then(|r| TemplateId::new(r.template_id).ok())
+            .and_then(|t| self.templates.get_key_value(&t).map(|(k, _)| k.as_str().to_owned()))
+            .unwrap_or_else(|| "unknown".to_owned());
+        self.store.metrics().spawn_decision(d, Layer::Approval, why, &template, tier);
     }
 
     /// Kill an agent: delete its objects (voids its token) and mark it.
     /// Allowed for its own caller with `kill:own`, or anyone with `spawn:*`.
     pub async fn kill(&self, who: &CallerConfig, agent_id: &str) -> Result<(), OrchestratorError> {
         let row = self.store.agent(agent_id).await?.ok_or(OrchestratorError::NotFound)?;
-        let admin = who.scopes.contains(&Scope::SpawnAny) && who.kind != agents_core::model::CallerKind::Mcp;
-        let own = who.scopes.contains(&Scope::KillOwn) && row.caller == who.id.as_str();
-        if !(admin || own) {
+        if !Self::may_act(who, &row) {
             return Err(OrchestratorError::NotFound);
         }
         let agent = AgentId::new(row.id.clone()).map_err(|_| OrchestratorError::NotFound)?;
+        let started = std::time::Instant::now();
         if let Err(e) = self.spawner.delete(&object_name(&agent)).await {
+            self.store.metrics().kill(false, started.elapsed());
             self.store.audit("control", Some(agent_id), "agent.kill_failed", json!({ "by": who.id, "error": e.to_string() })).await?;
             return Err(OrchestratorError::Conflict("delete failed; see audit log"));
         }
         let changed = self.store.transition(agent_id, &[Status::Parked, Status::Starting, Status::Running], Status::Killed).await?;
+        self.store.metrics().kill(true, started.elapsed());
         self.store.audit("operator", Some(agent_id), "agent.kill", json!({ "by": who.id, "was_live": changed })).await?;
         Ok(())
+    }
+
+    /// Whether `who` may act on this agent (kill, message, end): its own
+    /// caller with `kill:own`, or an operator with `spawn:*` or `manage:all`.
+    /// Never approval: that is `decide`, which needs `approve:LEVEL`.
+    fn may_act(who: &CallerConfig, row: &crate::store::AgentRow) -> bool {
+        let admin = (who.scopes.contains(&Scope::SpawnAny) || who.scopes.contains(&Scope::ManageAll))
+            && who.kind != agents_core::model::CallerKind::Mcp;
+        let own = who.scopes.contains(&Scope::KillOwn) && row.caller == who.id.as_str();
+        admin || own
+    }
+
+    /// Whether this agent's template is interactive.
+    #[must_use]
+    pub fn interactive(&self, row: &crate::store::AgentRow) -> bool {
+        TemplateId::new(row.template_id.clone()).ok().and_then(|t| self.templates.get(&t)).is_some_and(|t| t.interactive)
+    }
+
+    /// Checks shared by follow-up messages and end requests. MCP callers are
+    /// refused: a follow-up is a new instruction, and theirs must pass the
+    /// semantic guard, which only spawns do.
+    async fn live_session(&self, who: &CallerConfig, agent_id: &str) -> Result<(), OrchestratorError> {
+        let row = self.store.agent(agent_id).await?.ok_or(OrchestratorError::NotFound)?;
+        if !Self::may_act(who, &row) {
+            return Err(OrchestratorError::NotFound);
+        }
+        if who.kind == agents_core::model::CallerKind::Mcp {
+            return Err(OrchestratorError::Forbidden("MCP callers cannot message agents"));
+        }
+        if !self.interactive(&row) {
+            return Err(OrchestratorError::Conflict("template is not interactive"));
+        }
+        if row.status != "running" {
+            return Err(OrchestratorError::Conflict("agent is not running"));
+        }
+        Ok(())
+    }
+
+    /// Send a follow-up message to a live interactive agent. Returns its seq.
+    pub async fn post_message(&self, who: &CallerConfig, agent_id: &str, text: &str) -> Result<i64, OrchestratorError> {
+        if text.trim().is_empty() || text.len() > MAX_FOLLOW_UP {
+            return Err(OrchestratorError::Conflict("message must be 1 to 16384 bytes"));
+        }
+        self.live_session(who, agent_id).await?;
+        let seq = self.store.add_message(agent_id, "operator", "operator", &json!({ "text": text, "by": who.id })).await?;
+        self.store.audit("operator", Some(agent_id), "agent.message", json!({ "by": who.id, "seq": seq, "bytes": text.len() })).await?;
+        Ok(seq)
+    }
+
+    /// Ask a live interactive agent to post its result and exit.
+    pub async fn request_end(&self, who: &CallerConfig, agent_id: &str) -> Result<i64, OrchestratorError> {
+        self.live_session(who, agent_id).await?;
+        let seq = self.store.add_message(agent_id, "operator", "end", &json!({ "by": who.id })).await?;
+        self.store.audit("operator", Some(agent_id), "agent.end_requested", json!({ "by": who.id, "seq": seq })).await?;
+        Ok(seq)
     }
 
     /// Delete the cluster objects of agents that finished more than
     /// `after_secs` ago. The row, result and audit trail stay. Returns how many
     /// were reaped; a failed delete is audited and retried next sweep.
     pub async fn reap(&self, after_secs: u32) -> Result<usize, OrchestratorError> {
+        // An agent whose pod has exited but which never posted a result stays
+        // `running` forever: nothing else observes the pod. Mark those failed
+        // so they are swept below and stop looking alive on the dashboard.
+        for id in self.store.running_ids().await? {
+            let Ok(agent) = AgentId::new(id.clone()) else { continue };
+            // Only a definite "stopped" counts; an API error or dry-run's
+            // "can't tell" leaves the agent alone.
+            let Ok(Some(true)) = self.spawner.pod_stopped(&object_name(&agent)).await else { continue };
+            // Give a just-started agent a moment: its pod may not exist yet.
+            let Ok(Some(row)) = self.store.agent(&id).await else { continue };
+            if row.created_at > time::OffsetDateTime::now_utc() - time::Duration::minutes(2) {
+                continue;
+            }
+            // Audit only if this sweep made the change; the agent may have
+            // posted its result between the two reads.
+            if self.store.transition(&id, &[Status::Running], Status::Failed).await? {
+                self.store.audit("control", Some(&id), "agent.pod_stopped", json!({})).await?;
+                self.store.metrics().reaper_action("pod_stopped");
+            }
+        }
         let mut n = 0;
         for id in self.store.reapable(after_secs).await? {
             let Ok(agent) = AgentId::new(id.clone()) else { continue };
+            // The pod's log is the agent's only record of its last steps, and
+            // it dies with the pod.
+            match self.spawner.logs(&object_name(&agent), REAP_LOG_LINES).await {
+                Ok(Some(text)) if !text.trim().is_empty() => {
+                    let clipped: String = text.chars().take(REAP_LOG_CHARS).collect();
+                    self.store.add_message(&id, "system", "pod_log", &json!({ "text": clipped, "truncated": text.chars().count() > REAP_LOG_CHARS })).await?;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.store.audit("control", Some(&id), "agent.log_unavailable", json!({ "error": e.to_string() })).await?;
+                }
+            }
             match self.spawner.delete(&object_name(&agent)).await {
                 Ok(()) => {
                     self.store.mark_reaped(&id).await?;
-                    self.store.audit("control", Some(&id), "agent.reaped", json!({ "objects": ["Pod", "ServiceAccount", "NetworkPolicy"] })).await?;
+                    self.store.audit("control", Some(&id), "agent.reaped", json!({ "objects": ["Pod", "ServiceAccount", "NetworkPolicy", "ConfigMap"] })).await?;
+                    self.store.metrics().reaper_action("reaped");
                     n += 1;
                 }
                 Err(e) => {
                     self.store.audit("control", Some(&id), "agent.reap_failed", json!({ "error": e.to_string() })).await?;
+                    self.store.metrics().reaper_action("reap_failed");
                 }
             }
         }
@@ -276,10 +426,13 @@ impl Orchestrator {
     }
 
     /// Whether `who` may see everything or only its own agents: operators
-    /// (`spawn:*`) and read-only viewers (`read:all`), never MCP callers.
+    /// (`spawn:*`), managers (`manage:all`) and read-only viewers
+    /// (`read:all`), never MCP callers.
     #[must_use]
     pub fn sees_all(who: &CallerConfig) -> bool {
         who.kind != agents_core::model::CallerKind::Mcp
-            && (who.scopes.contains(&Scope::SpawnAny) || who.scopes.contains(&Scope::ReadAll))
+            && (who.scopes.contains(&Scope::SpawnAny)
+                || who.scopes.contains(&Scope::ReadAll)
+                || who.scopes.contains(&Scope::ManageAll))
     }
 }
