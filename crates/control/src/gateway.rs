@@ -204,6 +204,15 @@ pub enum ToolBackend {
     },
 }
 
+/// Hex SHA-256 of some bytes.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    Sha256::digest(bytes).iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
 fn default_tool_timeout() -> u64 {
     30
 }
@@ -750,12 +759,25 @@ async fn execute(g: &Arc<Gateway>, a: &AgentCtx, name: &str, backend: &ToolBacke
     };
     g.store.metrics().tool_call(sensitivity, if out.is_ok() { "allowed" } else { "error" }, layer);
     let _ = g.store.record_tool_call(&a.id, name, &args, outcome, approval).await;
+    // The audit names the tool, the outcome, whether a person decided, and a
+    // hash of the arguments: the chain stays verifiable without copying what
+    // may be the agent's data into it.
+    let args_sha = sha256_hex(&serde_json::to_vec(&args).unwrap_or_default());
+    let _ = g
+        .store
+        .audit("gateway", Some(&a.id), "tool.call", json!({
+            "tool": name,
+            "ok": out.is_ok(),
+            "approval": approval,
+            "error": out.as_ref().err().map(|e| e.chars().take(200).collect::<String>()),
+            "args_sha256": args_sha,
+        }))
+        .await;
     let returned = match &out {
         Ok(v) => json!({ "tool": name, "output": v }),
         Err(m) => json!({ "tool": name, "error": m }),
     };
     let _ = g.store.add_message(&a.id, "tool", "tool_result", &returned).await;
-    let _ = g.store.audit("gateway", Some(&a.id), "tool.call", json!({ "tool": name, "ok": out.is_ok(), "approval": approval })).await;
     match out {
         Ok(v) => Json(json!({ "result": "ok", "output": v })).into_response(),
         Err(m) => err(StatusCode::BAD_GATEWAY, &m),
