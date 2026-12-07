@@ -113,7 +113,7 @@ impl Orchestrator {
         // L1.
         let l1 = check_spawn(&req, template, Some(&caller.policy), usage, &self.cluster);
         self.store
-            .audit("control", None, "spawn.l1", json!({ "caller": caller_id, "template": req.template_id, "passed": l1.passed(), "checks": l1.checks }))
+            .audit("control", None, "spawn.l1", json!({ "caller": caller_id, "template": req.template_id, "attempt": attempt, "passed": l1.passed(), "checks": l1.checks }))
             .await?;
         let metrics = self.store.metrics();
         // Only registered templates become label values; a caller-supplied id never does.
@@ -132,8 +132,8 @@ impl Orchestrator {
         let l2 = self.guard.judge_spawn(template, &req, &recent).await;
         self.store
             .audit("guard", None, "spawn.l2", match &l2 {
-                Ok(r) => json!({ "caller": caller_id, "verdict": r.verdict, "reason": r.reason }),
-                Err(e) => json!({ "caller": caller_id, "failure": e.to_string() }),
+                Ok(r) => json!({ "caller": caller_id, "attempt": attempt, "verdict": r.verdict, "reason": r.reason }),
+                Err(e) => json!({ "caller": caller_id, "attempt": attempt, "failure": e.to_string() }),
             })
             .await?;
         let level = template.tier.max(Level::High);
