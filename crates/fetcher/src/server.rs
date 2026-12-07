@@ -74,11 +74,18 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+/// At most `n` characters, for a log or an error message.
+fn clip(v: &serde_json::Value) -> String {
+    v.to_string().chars().take(200).collect()
+}
+
 fn err(e: &FetchError) -> Response {
     (e.status(), Json(json!({ "error": e.to_string(), "kind": e.kind() }))).into_response()
 }
 
 fn bad_request(kind: &'static str, message: &str) -> Response {
+    // A refusal the caller cannot see is a dead end for whoever debugs it.
+    tracing::info!(kind, message, "request refused");
     (StatusCode::BAD_REQUEST, Json(json!({ "error": message, "kind": kind }))).into_response()
 }
 
@@ -123,12 +130,13 @@ async fn fetch(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
     if !app.settings.authorised(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
     }
-    let Ok(args) = serde_json::from_value::<FetchArgs>(body.arguments) else {
-        return bad_request("invalid_arguments", "bad arguments");
+    let Ok(args) = serde_json::from_value::<FetchArgs>(body.arguments.clone()) else {
+        return bad_request("invalid_arguments", &format!("expected {{\"url\": ...}}; got {}", clip(&body.arguments)));
     };
     let Ok(Ok(_permit)) = tokio::time::timeout(MAX_DURATION, app.in_flight.acquire()).await else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "busy", "kind": "busy" }))).into_response();
     };
+    tracing::info!(url = %args.url, "fetch");
     match app.fetcher.fetch(&args.url).await {
         Ok(f) => Json(json!({
             "final_url": f.final_url,
@@ -151,7 +159,7 @@ async fn search(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Jso
     }
     let args: SearchArgs = match serde_json::from_value(body.arguments) {
         Ok(a) => a,
-        Err(e) => return bad_request("invalid_arguments", &format!("bad arguments: {e}")),
+        Err(e) => return bad_request("invalid_arguments", &format!("expected {{\"query\": ..., \"limit\": 1-10}}; {e}")),
     };
     let query = args.query.trim();
     if query.is_empty() || query.chars().count() > MAX_QUERY_CHARS {
@@ -164,8 +172,12 @@ async fn search(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Jso
     let Ok(Ok(_permit)) = tokio::time::timeout(MAX_DURATION, app.in_flight.acquire()).await else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "busy", "kind": "busy" }))).into_response();
     };
+    tracing::info!(query, limit, "search");
     match search.search(query, limit).await {
-        Ok(results) => Json(json!({ "results": results })).into_response(),
+        Ok(results) => {
+            tracing::info!(hits = results.len(), "search done");
+            Json(json!({ "results": results })).into_response()
+        }
         Err(e) => {
             tracing::info!(kind = e.kind(), "search failed");
             err(&e)
