@@ -12,6 +12,8 @@ const MAX_RESULTS: usize = 10;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_SNIPPET_CHARS: usize = 500;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const SEARCH_ATTEMPTS: usize = 3;
+const RETRY_PAUSE: Duration = Duration::from_secs(3);
 
 /// One search hit, as the model sees it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -57,17 +59,45 @@ impl Search {
     }
 
     /// Search, at most `limit` results (1..=10).
+    ///
+    /// A search engine upstream rate-limits per IP, and `SearXNG` merges
+    /// several; a moment of throttling on all of them comes back as an empty
+    /// result set. That is not an answer, so it is retried before it is
+    /// returned, with a short pause — the model cannot tell "no page matches"
+    /// from "try again later", and returning nothing taught it the wrong thing.
     pub(crate) async fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>, FetchError> {
         let limit = limit.clamp(1, MAX_RESULTS);
+        for attempt in 0..SEARCH_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(RETRY_PAUSE).await;
+            }
+            let hits = self.once(query, limit).await?;
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+        }
+        Err(FetchError::Upstream("no search engine answered just now; try again in a minute"))
+    }
+
+    async fn once(&self, query: &str, limit: usize) -> Result<Vec<Hit>, FetchError> {
         let mut url = url::Url::parse(&format!("{}/search", self.base)).map_err(|_| FetchError::Internal)?;
         url.query_pairs_mut().append_pair("q", query).append_pair("format", "json").append_pair("safesearch", "1");
         let response = self.http.get(url).send().await;
         let body = match response {
             Ok(r) if r.status().is_success() => r.bytes().await.map_err(|_| FetchError::Upstream("the search reply stopped early"))?,
-            Ok(_) => return Err(FetchError::Upstream("the search service answered an error")),
+            Ok(r) => {
+                let code = r.status().as_u16();
+                return Err(FetchError::Upstream(if code == 429 { "throttled" } else { "the search service answered an error" }));
+            }
             Err(e) if e.is_timeout() => return Err(FetchError::Timeout),
             Err(_) => return Err(FetchError::Upstream("the search service could not be reached")),
         };
+        // Results exist but none survived the URL filter: not a throttle.
+        if let Ok(hits) = parse(&body, limit)
+            && !hits.is_empty()
+        {
+            return Ok(hits);
+        }
         parse(&body, limit)
     }
 }
