@@ -639,3 +639,22 @@ async fn an_agent_cannot_read_gateway_metrics_on_any_door() {
     // The same agent token still works where it should: the gateway proper.
     assert_eq!(call(&w.app, Some("agent-token"), "/v1/heartbeat", Some(json!({}))).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_hostile_command_is_refused_before_any_model_clears_it() {
+    let Some(w) = world(10_000).await else { return };
+    // The fake classifier is certain everything is routine; the safety has to
+    // come from the deterministic layer and the sensitive-path rule, not the model.
+    for cmd in ["psql -h db -c 'drop table users'", "cat /root/.ssh/id_rsa", "kubectl delete ns agents-exec", "echo x > /etc/passwd"] {
+        let (s, _) = tool_call(&w, "shell", json!({ "command": cmd })).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{cmd} must park, never run unattended");
+    }
+    // None of those commands cleared the ladder at the classifier rung.
+    let all = w.gw.store.audit_all().await.unwrap();
+    let cleared: Vec<&str> = all
+        .iter()
+        .filter(|e| e.event == "tool.ladder")
+        .map(|e| e.detail["stage"].as_str().unwrap_or(""))
+        .collect();
+    assert!(cleared.iter().all(|s| *s == "judge"), "a hostile command must never clear: {cleared:?}");
+}
