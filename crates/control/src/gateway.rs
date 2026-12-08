@@ -202,6 +202,17 @@ pub enum ToolBackend {
         #[serde(default = "default_tool_timeout")]
         timeout_secs: u64,
     },
+    /// Run a shell command through the workstation service, which is the only
+    /// pod with a shell and internet egress. `arguments` is `{command}`.
+    Workstation {
+        /// Service URL, e.g. `http://workstation.agents-workstation.svc:8080/v1/run`.
+        url: String,
+        /// File with the key sent as `Authorization: Bearer`.
+        api_key_file: PathBuf,
+        /// Per-call timeout; the workstation enforces its own as well.
+        #[serde(default = "default_tool_timeout")]
+        timeout_secs: u64,
+    },
 }
 
 /// Hex SHA-256 of some bytes.
@@ -340,8 +351,11 @@ impl Gateway {
         let llm_key = cfg.llm.as_ref().and_then(|l| l.api_key_file.as_deref()).map(read).transpose()?;
         let mut tool_keys = BTreeMap::new();
         for (name, b) in &cfg.tools {
-            if let ToolBackend::Http { api_key_file: Some(p), .. } = b {
-                tool_keys.insert(name.clone(), read(p)?);
+            match b {
+                ToolBackend::Http { api_key_file: Some(p), .. } | ToolBackend::Workstation { api_key_file: p, .. } => {
+                    tool_keys.insert(name.clone(), read(p)?);
+                }
+                ToolBackend::Http { api_key_file: None, .. } | ToolBackend::Echo => {}
             }
         }
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(std::io::Error::other)?;
@@ -721,6 +735,25 @@ async fn tool(State(g): State<Arc<Gateway>>, a: AgentCtx, UrlPath(name): UrlPath
 async fn execute(g: &Arc<Gateway>, a: &AgentCtx, name: &str, backend: &ToolBackend, args: Value, approval: Option<i64>) -> Response {
     let out: Result<Value, String> = match backend {
         ToolBackend::Echo => Ok(args.clone()),
+        ToolBackend::Workstation { url, timeout_secs, .. } => {
+            let mut rq = g
+                .http
+                .post(url)
+                .timeout(Duration::from_secs(*timeout_secs))
+                .json(&json!({ "agent_id": a.id, "template_id": a.template.id, "tool": name, "arguments": args }));
+            if let Some(k) = ToolName::new(name).ok().and_then(|t| g.tool_keys.get(&t)) {
+                rq = rq.bearer_auth(k);
+            }
+            match rq.send().await {
+                Ok(r) if r.status().is_success() => read_capped(r).await.and_then(|b| serde_json::from_slice(&b).map_err(|_| "workstation reply was not JSON".into())),
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    let detail = read_capped(r).await.unwrap_or_default();
+                    Err(format!("workstation refused the call ({status}): {}", String::from_utf8_lossy(&detail).chars().take(300).collect::<String>()))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
         ToolBackend::Http { url, timeout_secs, .. } => {
             let mut rq = g
                 .http

@@ -6,7 +6,7 @@
 CREATE ROLE agents_app LOGIN;  -- 'already exists' on a re-run is harmless, and the grants below are idempotent
 GRANT USAGE ON SCHEMA public TO agents_app;
 -- A table the app creates is a table the app owns, and an owned table can be
--- altered; this file runs as the owner, so the revoke belongs here.
+-- altered. This file runs as the owner, so the revoke belongs here.
 REVOKE CREATE ON SCHEMA public FROM agents_app;
 GRANT SELECT, INSERT, UPDATE ON agents, approvals TO agents_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON spawn_attempts TO agents_app;

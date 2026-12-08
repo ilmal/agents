@@ -460,9 +460,16 @@ async fn app_role_cannot_rewrite_the_audit_log() {
     let role = format!("app_{:08x}", rand::random::<u32>());
     // Roles are cluster-wide, so both get a fresh name per run.
     let backup = format!("backup_{:08x}", rand::random::<u32>());
-    let roles = include_str!("../../../deploy/roles.sql").replace("agents_app", &role).replace("agents_backup", &backup);
+    // Comments go first: prose in one may contain a semicolon and split a statement.
+    let roles: String = include_str!("../../../deploy/roles.sql")
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("agents_app", &role)
+        .replace("agents_backup", &backup);
     for stmt in roles.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        let stmt: String = stmt.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+        let stmt = stmt.to_owned();
         if stmt.trim().is_empty() {
             continue;
         }

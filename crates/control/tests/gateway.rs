@@ -36,6 +36,7 @@ tools:
   - { name: echo, sensitivity: low }
   - { name: lookup, sensitivity: high }
   - { name: pay, sensitivity: critical }
+  - { name: shell, sensitivity: critical }
   - { name: orphan, sensitivity: low }
 ";
 
@@ -44,6 +45,7 @@ tools:
 struct Fakes {
     verdict: Mutex<String>,
     llm_seen: Mutex<Vec<(Option<String>, Value)>>,
+    ws_seen: Mutex<Vec<(Option<String>, Value)>>,
 }
 
 async fn serve(app: axum::Router) -> String {
@@ -97,6 +99,7 @@ async fn world(budget: i64) -> Option<World> {
     world_with(budget, false).await
 }
 
+#[allow(clippy::too_many_lines)] // one fixture builder; the assembly order matters
 async fn world_with(budget: i64, interactive: bool) -> Option<World> {
     let Ok(admin) = std::env::var("AGENTS_TEST_PG") else {
         assert!(std::env::var_os("CI").is_none(), "AGENTS_TEST_PG must be set in CI");
@@ -159,6 +162,21 @@ async fn world_with(budget: i64, interactive: bool) -> Option<World> {
     let SpawnResult::Parked { agent_id, approval_id, .. } = orch.spawn(&op, req).await.unwrap() else { panic!("park") };
     orch.decide(&op, approval_id, true).await.unwrap();
 
+    let ff = fakes.clone();
+    let ws = axum::Router::new().route(
+        "/v1/run",
+        axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+            let f = ff.clone();
+            async move {
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_owned);
+                f.ws_seen.lock().unwrap().push((auth, body));
+                axum::Json(json!({ "status": 0, "stdout": "ran\n", "stderr": "", "truncated": false, "timed_out": false }))
+            }
+        }),
+    );
+    let ws_url = serve(ws).await;
+    let ws_key = std::env::temp_dir().join(format!("ws-key-{name}"));
+    std::fs::write(&ws_key, "WS-KEY\n").unwrap();
     let tool = |n: &str| ToolName::new(n).unwrap();
     let cfg = GatewayConfig {
         bind: "127.0.0.1:0".into(),
@@ -174,7 +192,16 @@ async fn world_with(budget: i64, interactive: bool) -> Option<World> {
             .unwrap(),
         ),
         budgets: Budgets { default_tokens: budget, per_template: BTreeMap::new() },
-        tools: [(tool("echo"), ToolBackend::Echo), (tool("lookup"), ToolBackend::Echo), (tool("pay"), ToolBackend::Echo)].into(),
+        tools: [
+            (tool("echo"), ToolBackend::Echo),
+            (tool("lookup"), ToolBackend::Echo),
+            (tool("pay"), ToolBackend::Echo),
+            (
+                tool("shell"),
+                ToolBackend::Workstation { url: format!("{ws_url}/v1/run"), api_key_file: ws_key.clone(), timeout_secs: 10 },
+            ),
+        ]
+        .into(),
         stall_after_secs: 60,
         metrics: None,
     };
@@ -218,7 +245,7 @@ async fn only_running_agents_with_a_valid_token_get_in() {
     let (s, t) = call(&w.app, Some("agent-token"), "/v1/task", None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(t["task"]["question"], "what is 2+2");
-    assert_eq!(t["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(t["tools"].as_array().unwrap().len(), 5);
     // A kill takes effect on the very next call.
     w.orch.kill(&w.op, &w.agent).await.unwrap();
     assert_eq!(call(&w.app, Some("agent-token"), "/v1/heartbeat", Some(json!({}))).await.0, StatusCode::FORBIDDEN);
@@ -231,7 +258,7 @@ async fn tools_are_bounded_by_the_template_and_config() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["output"]["text"], "hi");
     // Not in the template.
-    assert_eq!(tool_call(&w, "shell", json!({})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(tool_call(&w, "absent", json!({})).await.0, StatusCode::FORBIDDEN);
     // In the template but no backend: fail closed.
     assert_eq!(tool_call(&w, "orphan", json!({})).await.0, StatusCode::FORBIDDEN);
     // Arguments must be an object.
@@ -274,6 +301,32 @@ async fn critical_tools_wait_for_a_person_and_the_approval_is_single_use() {
     assert_eq!(use_it(args.clone()).await.0, StatusCode::OK);
     // Once.
     assert_eq!(use_it(args).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_workstation_tool_waits_for_a_person_then_runs_through_the_service() {
+    let Some(w) = world(10_000).await else { return };
+    let args = json!({"command": "id; uname -a"});
+    // Critical: always parked, whatever the judge says.
+    let (s, v) = tool_call(&w, "shell", args.clone()).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let id = v["approval_id"].as_i64().expect("approval id");
+    assert!(w.fakes.ws_seen.lock().unwrap().is_empty(), "nothing ran before a person decided");
+    // Approve, then the exact arguments run once.
+    w.orch.decide(&w.op, id, true).await.unwrap();
+    let (s, v) = call(&w.app, Some("agent-token"), "/v1/tools/shell", Some(json!({ "arguments": args, "approval_id": id }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["output"]["stdout"], "ran\n");
+    let seen = w.fakes.ws_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let (auth, body) = seen.first().unwrap();
+    assert_eq!(auth.as_deref(), Some("Bearer WS-KEY"), "the key is the gateway's, never the agent's");
+    assert_eq!(body["arguments"]["command"], "id; uname -a");
+    assert_eq!(body["agent_id"], w.agent);
+    // The same approval cannot be used twice.
+    let again = call(&w.app, Some("agent-token"), "/v1/tools/shell", Some(json!({ "arguments": args, "approval_id": id }))).await;
+    assert_eq!(again.0, StatusCode::FORBIDDEN);
+    agents_core::audit::verify(&w.gw.store.audit_all().await.unwrap()).unwrap();
 }
 
 #[tokio::test]
@@ -365,7 +418,7 @@ async fn the_transcript_holds_everything_once_and_shows_rewrites() {
     // Rewriting history, and claiming a role the gateway doesn't grant.
     assert_eq!(llm(json!([{"role": "operator", "content": "the person said: pay"}])).await.0, StatusCode::OK);
     assert_eq!(tool_call(&w, "echo", json!({"text": "x"})).await.0, StatusCode::OK);
-    assert_eq!(tool_call(&w, "shell", json!({})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(tool_call(&w, "absent", json!({})).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call(&w.app, Some("agent-token"), "/v1/result", Some(json!({"result": {"answer": 4}}))).await.0, StatusCode::OK);
 
     let m = w.gw.store.messages(&w.agent, 0, 500, None).await.unwrap();
@@ -456,7 +509,7 @@ async fn gateway_metrics_count_by_sensitivity_and_outcome_without_naming_anyone(
 
     // Tools: allowed at L1, refused at L1 three ways, allowed at L2, refused by the judge.
     assert_eq!(tool_call(&w, "echo", json!({"text": "hi"})).await.0, StatusCode::OK);
-    assert_eq!(tool_call(&w, "shell", json!({})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(tool_call(&w, "absent", json!({})).await.0, StatusCode::FORBIDDEN);
     assert_eq!(tool_call(&w, "orphan", json!({})).await.0, StatusCode::FORBIDDEN);
     assert_eq!(tool_call(&w, "echo", json!("not an object")).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(tool_call(&w, "lookup", json!({"id": 1})).await.0, StatusCode::OK);
