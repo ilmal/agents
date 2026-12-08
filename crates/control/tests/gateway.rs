@@ -174,6 +174,11 @@ async fn world_with(budget: i64, interactive: bool) -> Option<World> {
             }
         }),
     );
+    let classifier = axum::Router::new().route(
+        "/v1/decide",
+        axum::routing::post(|| async { axum::Json(json!({ "answers": { "routine": { "type": "noul", "noul": 0.999 } } })) }),
+    );
+    let classifier_url = serve(classifier).await;
     let ws_url = serve(ws).await;
     let ws_key = std::env::temp_dir().join(format!("ws-key-{name}"));
     std::fs::write(&ws_key, "WS-KEY\n").unwrap();
@@ -204,6 +209,7 @@ async fn world_with(budget: i64, interactive: bool) -> Option<World> {
         .into(),
         stall_after_secs: 60,
         metrics: None,
+        classifier: Some(agents_control::gateway::ClassifierConfig { url: classifier_url, api_key_file: None, timeout_secs: 5 }),
     };
     let key = std::env::temp_dir().join(format!("gw-key-{name}"));
     std::fs::write(&key, "UPSTREAM-KEY\n").unwrap();
@@ -327,6 +333,29 @@ async fn a_workstation_tool_waits_for_a_person_then_runs_through_the_service() {
     let again = call(&w.app, Some("agent-token"), "/v1/tools/shell", Some(json!({ "arguments": args, "approval_id": id }))).await;
     assert_eq!(again.0, StatusCode::FORBIDDEN);
     agents_core::audit::verify(&w.gw.store.audit_all().await.unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn the_ladder_clears_routine_commands_but_never_bypasses_the_human_gate() {
+    let Some(w) = world(10_000).await else { return };
+    // An exact-safe command is clear at the first step: no classifier, no judge,
+    // but the tool is critical, so it still parks for a person.
+    let (s, v) = tool_call(&w, "shell", json!({ "command": "pwd" })).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let id = v["approval_id"].as_i64().expect("parked");
+    w.orch.decide(&w.op, id, true).await.unwrap();
+    let (s, _) = call(&w.app, Some("agent-token"), "/v1/tools/shell", Some(json!({ "arguments": { "command": "pwd" }, "approval_id": id }))).await;
+    assert_eq!(s, StatusCode::OK);
+    // A command on a sensitive path is never cleared by the classifier, even
+    // though this fake classifier is certain about everything: it still parks.
+    let (s, v) = tool_call(&w, "shell", json!({ "command": "psql -c 'select 1'" })).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    // The audit chain records which rung decided.
+    let all = w.gw.store.audit_all().await.unwrap();
+    let rungs: Vec<String> = all.iter().filter(|e| e.event == "tool.ladder").map(|e| e.detail["stage"].as_str().unwrap_or("").to_owned()).collect();
+    assert!(rungs.contains(&"exact".to_owned()), "{rungs:?}");
+    assert!(rungs.contains(&"judge".to_owned()), "{rungs:?}");
+    agents_core::audit::verify(&all).unwrap();
 }
 
 #[tokio::test]

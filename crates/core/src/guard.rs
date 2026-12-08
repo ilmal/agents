@@ -82,6 +82,96 @@ pub fn combine(l1_passed: bool, level: Level, l2: Option<Result<GuardReply, Guar
     }
 }
 
+/// What the fast classifier (System-1) concluded about one command.
+///
+/// It only ever decides between "definitely fine, skip the heavy judge" and
+/// "ask the heavy judge". It cannot allow something the deterministic checks
+/// refused, and it cannot park or deny: those stay with the deterministic
+/// layer and the heavy judge, so the fast model can never be the only thing
+/// between a risky command and its execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "lowercase")]
+pub enum Classifier {
+    /// Confident the command is routine: the heavy judge is not consulted.
+    Clear,
+    /// Not confident, or the command touches something sensitive: escalate to
+    /// the heavy judge.
+    Ask {
+        /// Why it was escalated, logged verbatim.
+        reason: String,
+    },
+}
+
+/// Why the classifier produced no usable answer (unreachable, unparseable, or
+/// below its confidence threshold): the heavy judge is consulted instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifierUncertain {
+    /// The reason, for the audit trail.
+    pub reason: String,
+}
+
+/// Where one tool call's approval decision stands, across the three layers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "lowercase")]
+pub enum Ladder {
+    /// L1 allowed and the classifier cleared it: run without the heavy judge.
+    Run,
+    /// Everything before the heavy judge passed: the heavy judge decides.
+    AskHeavy,
+    /// L1 refused: nothing else is consulted.
+    Deny {
+        /// What failed.
+        reason: String,
+    },
+}
+
+/// Walk the deterministic, classifier and sensitive-path layers for one call.
+///
+/// The order is fixed and each layer can only make things stricter:
+/// 1. a deterministic refusal ends it (nothing else is consulted);
+/// 2. a deterministic **exact** match on a known-safe command runs it;
+/// 3. the classifier may clear it only when `may_clear` — a command that
+///    touches a database, a sensitive host or sensitive data can never be
+///    cleared here, whatever the classifier says;
+/// 4. anything else, and anything the classifier did not confidently clear,
+///    goes to the heavy judge.
+#[must_use]
+pub fn decide(
+    l1_passed: bool,
+    deterministic_exact_safe: bool,
+    may_clear: bool,
+    classifier: Option<&Result<Classifier, ClassifierUncertain>>,
+) -> LadderOutcome {
+    if !l1_passed {
+        return LadderOutcome::Deny { reason: "L1: deterministic check failed".into() };
+    }
+    if deterministic_exact_safe {
+        return LadderOutcome::Run;
+    }
+    if may_clear
+        && let Some(Ok(Classifier::Clear)) = classifier
+    {
+        return LadderOutcome::Run;
+    }
+    LadderOutcome::AskHeavy
+}
+
+/// The ladder's answer, kept separate from [`Outcome`] so the heavy judge's
+/// result is still what decides anything that reaches it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "lowercase")]
+pub enum LadderOutcome {
+    /// Run without consulting the heavy judge.
+    Run,
+    /// Hand to the heavy judge (which may allow, deny or park).
+    AskHeavy,
+    /// Refused before any model was consulted.
+    Deny {
+        /// What failed.
+        reason: String,
+    },
+}
+
 /// Parse the judge model's raw text. Expects one JSON object
 /// `{"verdict": "allow"|"deny"|"escalate", "reason": "…"}`, optionally
 /// wrapped in prose or a code fence. Anything else is `Unparseable`.
@@ -94,6 +184,54 @@ pub fn parse_reply(raw: &str) -> Result<GuardReply, GuardFailure> {
         return Err(GuardFailure::Unparseable);
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+mod ladder_tests {
+    use super::*;
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn clear() -> Result<Classifier, ClassifierUncertain> {
+        Ok(Classifier::Clear)
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn ask() -> Result<Classifier, ClassifierUncertain> {
+        Ok(Classifier::Ask { reason: "unusual".into() })
+    }
+
+    #[test]
+    fn a_deterministic_refusal_ends_it_and_no_model_is_asked() {
+        assert!(matches!(decide(false, true, true, Some(&clear())),
+            LadderOutcome::Deny { .. }));
+    }
+
+    #[test]
+    fn a_deterministic_exact_match_runs_without_either_model() {
+        assert_eq!(decide(true, true, true, None), LadderOutcome::Run);
+        // Even an escalatin classifier cannot loosen an exact match; it is a run either way.
+        assert_eq!(decide(true, true, true, Some(&ask())), LadderOutcome::Run);
+    }
+
+    #[test]
+    fn the_classifier_clears_routine_commands() {
+        assert_eq!(decide(true, false, true, Some(&clear())), LadderOutcome::Run);
+    }
+
+    #[test]
+    fn the_classifier_can_never_clear_a_sensitive_path() {
+        // may_clear is false for a command touching a database, a sensitive
+        // host or sensitive data: the heavy judge always sees it.
+        assert_eq!(decide(true, false, false, Some(&clear())), LadderOutcome::AskHeavy);
+    }
+
+    #[test]
+    fn an_unconfident_or_missing_classifier_goes_to_the_heavy_judge() {
+        let timeout = Err(ClassifierUncertain { reason: "timeout".into() });
+        for c in [Some(ask()), None, Some(timeout)] {
+            assert_eq!(decide(true, false, true, c.as_ref()), LadderOutcome::AskHeavy);
+        }
+    }
 }
 
 #[cfg(test)]

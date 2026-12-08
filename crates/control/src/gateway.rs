@@ -101,6 +101,10 @@ pub struct GatewayConfig {
     /// Seconds of silence before a running agent raises a stall alert.
     #[serde(default = "default_stall")]
     pub stall_after_secs: u32,
+    /// The fast classifier in front of the judge for shell commands. Absent:
+    /// every shell command goes to the heavy judge.
+    #[serde(default)]
+    pub classifier: Option<ClassifierConfig>,
     /// A second listener for metrics. Absent: the gateway serves none.
     #[serde(default)]
     pub metrics: Option<MetricsListener>,
@@ -108,6 +112,24 @@ pub struct GatewayConfig {
 
 fn default_stall() -> u32 {
     900
+}
+
+/// Where the fast classifier answers.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassifierConfig {
+    /// Base URL of the `Laya` `/v1/decide` endpoint.
+    pub url: String,
+    /// Bearer key, if the endpoint wants one.
+    #[serde(default)]
+    pub api_key_file: Option<PathBuf>,
+    /// Per-call timeout.
+    #[serde(default = "default_classifier_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_classifier_timeout() -> u64 {
+    5
 }
 
 /// Where and for whom the gateway's metrics are served. Never on `bind`:
@@ -342,6 +364,8 @@ pub struct Gateway {
     pub tool_keys: BTreeMap<ToolName, String>,
     /// Outbound HTTP.
     pub http: reqwest::Client,
+    /// The fast classifier, when configured.
+    pub classifier: Option<crate::classifier::ClassifierClient>,
 }
 
 impl Gateway {
@@ -360,7 +384,14 @@ impl Gateway {
         }
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(std::io::Error::other)?;
         let guard = Guard::new(cfg.guard.clone())?.with_metrics(store.metrics().clone());
-        Ok(Self { store, templates, guard, verifier, cfg, llm_key, tool_keys, http })
+        let classifier = match &cfg.classifier {
+            Some(c) => {
+                let key = c.api_key_file.as_deref().map(read).transpose()?;
+                Some(crate::classifier::ClassifierClient::new(&c.url, key, std::time::Duration::from_secs(c.timeout_secs))?)
+            }
+            None => None,
+        };
+        Ok(Self { store, templates, guard, verifier, cfg, llm_key, tool_keys, http, classifier })
     }
 
     /// One pass of stall detection. Alerts only.
@@ -692,8 +723,61 @@ async fn tool(State(g): State<Arc<Gateway>>, a: AgentCtx, UrlPath(name): UrlPath
         };
     }
 
-    // L2 for high and critical; a person for critical.
+    // The ladder for shell commands: deterministic exact-safe, then the fast
+    // classifier, then the heavy judge. A command can only be cleared at the
+    // first two steps when it is exact-safe or the classifier is very sure and
+    // the command is not on a sensitive path; everything else reaches the judge
+    // below, and a critical tool still parks for a person.
     let level = grant.sensitivity;
+    if name == "shell" {
+        let command = b.arguments.get("command").and_then(Value::as_str).unwrap_or_default();
+        let exact = agents_core::safe_cmd::definitely_safe(command);
+        let sensitive = crate::classifier::is_sensitive(command);
+        let classified = match &g.classifier {
+            Some(c) if !exact => Some(c.classify(command).await),
+            _ => None,
+        };
+        let ladder = agents_core::guard::decide(true, exact, !sensitive, classified.as_ref());
+        let stage = match &ladder {
+            agents_core::guard::LadderOutcome::Run => "exact" ,
+            _ => "judge",
+        };
+        let _ = g.store.audit(
+            "guard",
+            Some(&a.id),
+            "tool.ladder",
+            json!({
+                "tool": name,
+                "exact_safe": exact,
+                "sensitive": sensitive,
+                "stage": stage,
+                "outcome": match &ladder {
+                    agents_core::guard::LadderOutcome::Run => "run",
+                    agents_core::guard::LadderOutcome::AskHeavy => "judge",
+                    agents_core::guard::LadderOutcome::Deny { .. } => "deny",
+                },
+            }),
+        )
+        .await;
+        match ladder {
+            agents_core::guard::LadderOutcome::Deny { reason } => return deny("deny:l1", StatusCode::FORBIDDEN, reason, b.arguments).await,
+            // Clear: the classifier (or the exact list) decided. Critical still parks below.
+            agents_core::guard::LadderOutcome::Run => {
+                if level.needs_human() {
+                    let id = match g.store.insert_approval(&a.id, "tool", Some(&name), &b.arguments, level.as_str(), "critical: cleared by the fast path, still needs a person").await {
+                        Ok(id) => id,
+                        Err(e) => return store_err(&e),
+                    };
+                    let _ = g.store.record_tool_call(&a.id, &name, &b.arguments, "park", Some(id)).await;
+                    let _ = g.store.audit("gateway", Some(&a.id), "tool.park", json!({ "tool": name, "approval": id, "reason": "critical" })).await;
+                    g.store.metrics().tool_call(level.as_str(), "parked", "approval");
+                    return (StatusCode::ACCEPTED, Json(json!({ "result": "parked", "approval_id": id, "reason": "critical: needs a person" }))).into_response();
+                }
+                return execute(&g, &a, &name, &backend, b.arguments, None).await;
+            }
+            agents_core::guard::LadderOutcome::AskHeavy => {}
+        }
+    }
     let l2 = if level.needs_semantic_check() {
         let recent = match g.store.recent_tool_calls(&a.id, GUARD_WINDOW).await {
             Ok(r) => r.into_iter().map(|c| serde_json::to_value(c).unwrap_or_default()).collect::<Vec<_>>(),
