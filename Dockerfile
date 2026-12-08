@@ -5,6 +5,7 @@
 #   docker build --target runner  -t agents-runner  .   # what runs inside an agent pod
 #   docker build --target mcp     -t agents-mcp     .   # the MCP door
 #   docker build --target fetcher -t agents-fetcher .   # the one pod with internet
+#   docker build --target workstation -t agents-workstation .   # the one pod with a shell
 # All run as non-root on distroless with one binary each.
 
 FROM rust:1.100-slim-bookworm AS build
@@ -48,6 +49,27 @@ ENV BIND=0.0.0.0:8080
 EXPOSE 8080
 USER 65532:65532
 ENTRYPOINT ["/app/agents-fetcher"]
+
+# The agent's shell needs a real toolset: curl, DNS, TLS and the usual text
+# tools. Installed in its own layer so the runtime is a plain filesystem copy
+# and nothing from the package manager survives into the running pod.
+FROM debian:bookworm-slim AS tools
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      curl ca-certificates dnsutils netcat-openbsd openssl jq less procps iproute2 \
+      grep sed gawk file tar gzip unzip coreutils findutils diffutils \
+ && rm -rf /var/lib/apt/lists/*
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS workstation
+COPY --from=tools /usr/bin/ /usr/bin/
+COPY --from=tools /bin/ /bin/
+COPY --from=tools /usr/lib/x86_64-linux-gnu/ /usr/lib/x86_64-linux-gnu/
+COPY --from=tools /usr/share/ /usr/share/
+COPY --from=build /src/target/release/agents-workstation /app/agents-workstation
+ENV BIND=0.0.0.0:8080
+EXPOSE 8080
+USER 65532:65532
+ENTRYPOINT ["/app/agents-workstation"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS runner
 COPY --from=build /src/target/release/agents-runner /app/agents-runner
