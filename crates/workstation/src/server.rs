@@ -74,6 +74,8 @@ struct Envelope {
     #[serde(default)]
     agent_id: Option<String>,
     #[serde(default)]
+    template_id: Option<String>,
+    #[serde(default)]
     tool: Option<String>,
     arguments: Value,
 }
