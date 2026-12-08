@@ -429,7 +429,47 @@ the pod in plaintext inside the node, as the dashboard's do.
 
 ---
 
-## 10. Supply chain
+## 10. Shell commands: the three-rung ladder
+
+**Protecting:** the host an agent's command runs on, and everything the command
+could reach.
+
+**Attacker:** a model that has been argued into running something it should not
+— a destructive command, a credential read, or an attempt to reach the cluster
+plane.
+
+**What stops them, in order, each rung only ever stricter than the last:**
+
+1. **The deterministic exact list.** A command is clear only if it is
+   byte-for-byte one of a handful of read-only shapes (`pwd`, `ls` of a fixed
+   target, `cat` of a `/tmp` path, `id`, `date`, `uname -a`, `whoami`). Any
+   metacharacter, any absolute path outside `/tmp`, any other program is *not*
+   clear. It cannot be talked around because nothing about it reads the model.
+2. **The fast classifier.** A small decision model reads the command and gives
+   a calibrated probability that it is routine. It may clear a command only at
+   ≥ 0.97 **and** only when the command is not on a sensitive path (a database,
+   a credential, a production host, `kubectl`, `docker`). It can never deny and
+   can never park; its only other output is "ask the heavy judge".
+3. **The heavy judge.** Everything else, including anything the classifier is
+   unsure of or that touches a sensitive target, is judged by the model with
+   the full task context. A critical tool then parks for a person.
+
+**Why the ladder cannot be walked past:** the first rung is code, not a model;
+the second can only skip the third, never the first; and the third is what
+decides anything a person has not pre-approved. A command that reaches the
+sandbox has either matched the exact list, or been cleared by a very confident
+classifier on a non-sensitive target, or been allowed by the heavy judge and,
+for a critical tool, by a person.
+
+**Residual risk:** the classifier and the judge are models and can be fooled by
+a command crafted to look routine. That is why the exact list is tiny and why
+sensitive terms force the heavy judge; the pod's own isolation (gVisor,
+read-only root, no token, public-only egress) is the boundary that holds even
+if both models are wrong.
+
+---
+
+## 11. Supply chain
 
 **Protecting:** what an agent is told to do, and what it runs.
 
