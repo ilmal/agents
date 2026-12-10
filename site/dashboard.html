@@ -718,7 +718,7 @@ document.addEventListener('click',e=>{
  const af=t.closest('[data-agf]');
  if(af){agF=af.dataset.agf;render();return}
  const rn=t.closest('[data-run]');
- if(rn){const id=rn.dataset.run;openDlg({title:'Run '+id+'?',body:`<label class="f">Task<textarea id="spT" rows="3" style="width:100%;font:inherit;padding:8px;border-radius:6px;border:1px solid var(--ln);background:var(--bg);color:var(--hi)"></textarea></label>`+P('Goes through the same gates as any spawn: deterministic checks, then the semantic guard. What they refuse is shown here; what they park waits for an operator.'),label:'Start',cls:'pri',ok:async()=>{const task=($('#spT').value||'').trim();if(!task)throw new Error('Describe the task first.');await spawned(await post('/v1/spawn',{template_id:id,task_payload:{message:task}}))}});return}
+ if(rn){const id=rn.dataset.run;openDlg({title:'Run '+id+'?',body:`<label class="f">Task<textarea id="spT" rows="3" style="width:100%;font:inherit;padding:8px;border-radius:6px;border:1px solid var(--ln);background:var(--bg);color:var(--hi)"></textarea></label>`+P('Goes through the same gates as any spawn: deterministic checks, then the semantic guard. What they refuse is shown here; what they park waits for an operator.'),label:'Start',cls:'pri',ok:async()=>{const task=($('#spT').value||'').trim();if(!task)throw new Error('Describe the task first.');await spawned(await post('/v1/spawn',{template_id:id,task_payload:{task:task,message:task}}))}});return}
 });
 document.addEventListener('submit',e=>{if(e.target.id==='sayF'){e.preventDefault();sendSay()}});
 document.addEventListener('input',e=>{
