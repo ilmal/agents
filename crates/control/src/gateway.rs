@@ -224,6 +224,12 @@ pub enum ToolBackend {
         #[serde(default = "default_tool_timeout")]
         timeout_secs: u64,
     },
+    /// Answer from a local, read-only snapshot of the skill-usage log.
+    /// `arguments` is optional `{limit}`; it can only read, never write.
+    SkillUsage {
+        /// File holding the exported usage lines (mounted from a `ConfigMap`).
+        file: PathBuf,
+    },
     /// Run a shell command through the workstation service, which is the only
     /// pod with a shell and internet egress. `arguments` is `{command}`.
     Workstation {
@@ -379,7 +385,7 @@ impl Gateway {
                 ToolBackend::Http { api_key_file: Some(p), .. } | ToolBackend::Workstation { api_key_file: p, .. } => {
                     tool_keys.insert(name.clone(), read(p)?);
                 }
-                ToolBackend::Http { api_key_file: None, .. } | ToolBackend::Echo => {}
+                ToolBackend::Http { api_key_file: None, .. } | ToolBackend::Echo | ToolBackend::SkillUsage { .. } => {}
             }
         }
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(std::io::Error::other)?;
@@ -526,6 +532,30 @@ async fn task(a: AgentCtx) -> Response {
         "interactive": a.template.interactive,
     }))
     .into_response()
+}
+
+/// Rank the skill-usage snapshot. Lines are `time<TAB>host<TAB>skill` or
+/// `time<TAB>host<TAB>session<TAB>verb<TAB>skill`; each line counts once.
+fn skill_usage(file: &std::path::Path, args: &Value) -> Result<Value, String> {
+    const MAX_LIMIT: usize = 50;
+    let limit = args.get("limit").and_then(Value::as_u64).map_or(10, |n| usize::try_from(n).unwrap_or(10).clamp(1, MAX_LIMIT));
+    let text = std::fs::read_to_string(file).map_err(|e| format!("usage snapshot unreadable: {e}"))?;
+    let mut counts: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let mut fields = line.split('\t').filter(|f| !f.trim().is_empty());
+        let Some(_time) = fields.next() else { continue };
+        let Some(_host) = fields.next() else { continue };
+        // The skill is the last field; collect once rather than call last().
+        let Some(skill) = fields.collect::<Vec<_>>().last().map(|f| f.trim()) else { continue };
+        if crate::skills_snapshot::plausible(skill) {
+            *counts.entry(skill.to_owned()).or_default() += 1;
+        }
+    }
+    let mut ranked: Vec<(String, u64)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total: u64 = ranked.iter().map(|(_, n)| n).sum();
+    let top: Vec<Value> = ranked.iter().take(limit).map(|(s, n)| json!({ "skill": s, "uses": n })).collect();
+    Ok(json!({ "total_uses": total, "distinct_skills": ranked.len(), "top": top }))
 }
 
 async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, String> {
@@ -819,6 +849,7 @@ async fn tool(State(g): State<Arc<Gateway>>, a: AgentCtx, UrlPath(name): UrlPath
 async fn execute(g: &Arc<Gateway>, a: &AgentCtx, name: &str, backend: &ToolBackend, args: Value, approval: Option<i64>) -> Response {
     let out: Result<Value, String> = match backend {
         ToolBackend::Echo => Ok(args.clone()),
+        ToolBackend::SkillUsage { file } => skill_usage(file, &args),
         ToolBackend::Workstation { url, timeout_secs, .. } => {
             let mut rq = g
                 .http
