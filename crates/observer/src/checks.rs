@@ -35,6 +35,15 @@ pub enum CheckConfig {
         #[serde(default = "default_timeout")]
         timeout_secs: u64,
     },
+    /// Orphans from a host-exported snapshot: tmux sessions and temp dirs
+    /// older than `older_than_hours`, which no running agent claims. Read-only:
+    /// it reports, the reaper (run by a person or a critical agent) removes.
+    HostOrphans {
+        /// Path to the snapshot the host exporter writes.
+        file: String,
+        /// Only entries at least this old are reported.
+        older_than_hours: u64,
+    },
     /// The age of the newest file under each configured directory. A backup
     /// that quietly stopped is visible as an age past `max_age_hours`.
     BackupFreshness {
@@ -73,6 +82,7 @@ pub async fn run(cfg: &CheckConfig, client: &kube::Client, http: &reqwest::Clien
         CheckConfig::CrashLoop { namespaces, log_lines } => crash_loop(client, namespaces, *log_lines).await,
         CheckConfig::Storage => storage(client).await,
         CheckConfig::BackupFreshness { paths, max_age_hours } => backup_freshness(paths, *max_age_hours),
+        CheckConfig::HostOrphans { file, older_than_hours } => host_orphans(file, *older_than_hours),
         CheckConfig::HttpProbe { url, expect, timeout_secs } => http_probe(http, url, *expect, *timeout_secs).await,
         CheckConfig::Sql { url_file, query } => sql(url_file, query).await,
     }
@@ -149,6 +159,35 @@ async fn storage(client: &kube::Client) -> CheckResult {
         out.push(json!({ "node": name, "disk_or_memory_pressure": disk, "allocatable_memory": mem }));
     }
     Ok(json!({ "nodes": out }))
+}
+
+/// Convert a non-negative finite f64 to u64 without the workspace `as` lint.
+fn secs_of(f: f64) -> u64 {
+    if f.is_finite() && f > 0.0 { f.round().to_string().parse::<u64>().unwrap_or(0) } else { 0 }
+}
+
+/// Read the host snapshot and report entries older than the threshold.
+fn host_orphans(file: &str, older_than_hours: u64) -> CheckResult {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("snapshot not JSON: {e}"))?;
+    let cutoff_secs = older_than_hours.saturating_mul(3600);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let age = |ts: u64| now.saturating_sub(ts) >= cutoff_secs;
+    let mut sessions = Vec::new();
+    for s in v.get("tmux_sessions").and_then(Value::as_array).into_iter().flatten() {
+        let created = s.get("created").and_then(Value::as_u64).unwrap_or(0);
+        if age(created) {
+            sessions.push(json!({ "name": s.get("name").cloned().unwrap_or(Value::Null), "age_hours": now.saturating_sub(created) / 3600 }));
+        }
+    }
+    let mut dirs = Vec::new();
+    for d in v.get("temp_dirs").and_then(Value::as_array).into_iter().flatten() {
+        let mtime = secs_of(d.get("mtime").and_then(Value::as_f64).unwrap_or(0.0));
+        if age(mtime) {
+            dirs.push(json!({ "path": d.get("path").cloned().unwrap_or(Value::Null), "age_hours": now.saturating_sub(mtime) / 3600 }));
+        }
+    }
+    Ok(json!({ "older_than_hours": older_than_hours, "tmux_sessions": sessions, "temp_dirs": dirs }))
 }
 
 /// The newest modification time under each path, and whether it is fresh.
