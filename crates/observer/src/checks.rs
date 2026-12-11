@@ -1,0 +1,174 @@
+//! The configured checks. Each is a fixed question with a fixed shape of
+//! answer; none takes a URL or a command from the caller.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{Column, Row};
+
+/// One named check the operator configured.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum CheckConfig {
+    /// Cluster health: node status, and pods not Running/Succeeded.
+    ClusterHealth,
+    /// Crashed or restarting pods with their last log tail.
+    CrashLoop {
+        /// Namespaces to look in.
+        namespaces: Vec<String>,
+        /// How much of the last log to include per pod.
+        #[serde(default = "default_log_lines")]
+        log_lines: i64,
+    },
+    /// Disk/storage: node filesystem and PVC usage where exposed.
+    Storage,
+    /// A read-only HTTP GET to a fixed URL (health endpoint) with a status and
+    /// latency, never following redirects off the host.
+    HttpProbe {
+        /// The URL to GET.
+        url: String,
+        /// Expected status (default 200).
+        #[serde(default = "default_expect")]
+        expect: u16,
+        /// Per-probe timeout.
+        #[serde(default = "default_timeout")]
+        timeout_secs: u64,
+    },
+    /// A read-only SQL query against a configured database, returning at most
+    /// `limit` rows. The query is fixed by the operator.
+    Sql {
+        /// The connection string file (read-only role).
+        url_file: String,
+        /// The query to run.
+        query: String,
+    },
+}
+
+fn default_log_lines() -> i64 {
+    40
+}
+fn default_expect() -> u16 {
+    200
+}
+fn default_timeout() -> u64 {
+    10
+}
+
+/// What a check produced.
+pub type CheckResult = Result<Value, String>;
+
+/// Run one named check.
+pub async fn run(cfg: &CheckConfig, client: &kube::Client, http: &reqwest::Client) -> CheckResult {
+    match cfg {
+        CheckConfig::ClusterHealth => cluster_health(client).await,
+        CheckConfig::CrashLoop { namespaces, log_lines } => crash_loop(client, namespaces, *log_lines).await,
+        CheckConfig::Storage => storage(client).await,
+        CheckConfig::HttpProbe { url, expect, timeout_secs } => http_probe(http, url, *expect, *timeout_secs).await,
+        CheckConfig::Sql { url_file, query } => sql(url_file, query).await,
+    }
+}
+
+async fn cluster_health(client: &kube::Client) -> CheckResult {
+    use k8s_openapi::api::core::v1::Node;
+    let nodes: kube::Api<Node> = kube::Api::all(client.clone());
+    let list = nodes.list(&kube::api::ListParams::default()).await.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for n in &list.items {
+        let name = n.metadata.name.clone().unwrap_or_default();
+        let ready = n
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .and_then(|c| c.iter().find(|c| c.type_ == "Ready").map(|c| c.status == "True"))
+            .unwrap_or(false);
+        let pressure: Vec<String> = n
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .map_or_else(Vec::new, |c| c.iter().filter(|c| c.type_.ends_with("Pressure") && c.status == "True").map(|c| c.type_.clone()).collect());
+        let unschedulable = n.spec.as_ref().and_then(|s| s.unschedulable).unwrap_or(false);
+        out.push(json!({ "node": name, "ready": ready, "pressure": pressure, "unschedulable": unschedulable }));
+    }
+    Ok(json!({ "nodes": out }))
+}
+
+async fn crash_loop(client: &kube::Client, namespaces: &[String], log_lines: i64) -> CheckResult {
+    use k8s_openapi::api::core::v1::Pod;
+    let mut bad = Vec::new();
+    for ns in namespaces {
+        let api: kube::Api<Pod> = kube::Api::namespaced(client.clone(), ns);
+        let Ok(list) = api.list(&kube::api::ListParams::default()).await else { continue };
+        for p in &list.items {
+            let name = p.metadata.name.clone().unwrap_or_default();
+            let phase = p.status.as_ref().and_then(|s| s.phase.clone()).unwrap_or_default();
+            let statuses = p.status.as_ref().and_then(|s| s.container_statuses.clone()).unwrap_or_default();
+            let crash = statuses.iter().any(|c| c.restart_count > 0 && c.state.as_ref().and_then(|s| s.waiting.as_ref()).and_then(|w| w.reason.as_deref()) == Some("CrashLoopBackOff"));
+            let not_good = !matches!(phase.as_str(), "Running" | "Succeeded") || crash;
+            if !not_good {
+                continue;
+            }
+            let restarts: i32 = statuses.iter().map(|c| c.restart_count).sum();
+            let reason: String = statuses
+                .iter()
+                .filter_map(|c| c.state.as_ref().and_then(|s| s.waiting.as_ref()).and_then(|w| w.reason.clone()))
+                .collect::<Vec<_>>()
+                .join(",");
+            let log = api.logs(&name, &kube::api::LogParams { tail_lines: Some(log_lines), ..Default::default() }).await.unwrap_or_default();
+            let tail: String = log.chars().take(4000).collect();
+            bad.push(json!({ "namespace": ns, "pod": name, "phase": phase, "restarts": restarts, "reason": reason, "log_tail": tail }));
+        }
+    }
+    Ok(json!({ "unhealthy": bad }))
+}
+
+async fn storage(client: &kube::Client) -> CheckResult {
+    use k8s_openapi::api::core::v1::Node;
+    let nodes: kube::Api<Node> = kube::Api::all(client.clone());
+    let list = nodes.list(&kube::api::ListParams::default()).await.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for n in &list.items {
+        let name = n.metadata.name.clone().unwrap_or_default();
+        let disk = n
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .and_then(|c| c.iter().find(|c| c.type_ == "DiskPressure" || c.type_ == "MemoryPressure"))
+            .map(|c| c.status.clone());
+        // Allocatable memory is the one capacity number the API exposes.
+        let mem = n.status.as_ref().and_then(|s| s.allocatable.as_ref()).and_then(|a| a.get("memory")).map(|q| q.0.clone());
+        out.push(json!({ "node": name, "disk_or_memory_pressure": disk, "allocatable_memory": mem }));
+    }
+    Ok(json!({ "nodes": out }))
+}
+
+async fn http_probe(http: &reqwest::Client, url: &str, expect: u16, timeout_secs: u64) -> CheckResult {
+    let started = std::time::Instant::now();
+    let sent = http.get(url).timeout(Duration::from_secs(timeout_secs)).send().await;
+    match sent {
+        Ok(r) => {
+            let status = r.status().as_u16();
+            Ok(json!({ "url": url, "status": status, "ok": status == expect, "expected": expect, "ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX) }))
+        }
+        Err(e) => Ok(json!({ "url": url, "ok": false, "error": e.to_string(), "ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX) })),
+    }
+}
+
+/// A read-only SQL check. Uses the same `sqlx` pool type the other crates do;
+/// the connection string is read from the operator's file, and a read-only
+/// role is what makes "read-only" true at the database, not just by intent.
+async fn sql(url_file: &str, query: &str) -> CheckResult {
+    let url = std::fs::read_to_string(url_file).map_err(|e| format!("{url_file}: {e}"))?.trim().to_owned();
+    let pool = sqlx::PgPool::connect(&url).await.map_err(|e| e.to_string())?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query.to_owned())).fetch_all(&pool).await.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows.iter().take(100) {
+        let mut obj = serde_json::Map::new();
+        for (i, col) in row.columns().iter().enumerate() {
+            let v: Value = row.try_get::<Option<String>, _>(i).ok().flatten().map_or(Value::Null, Value::String);
+            obj.insert(col.name().to_owned(), v);
+        }
+        out.push(Value::Object(obj));
+    }
+    Ok(json!({ "rows": out }))
+}

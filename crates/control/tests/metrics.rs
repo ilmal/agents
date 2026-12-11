@@ -343,6 +343,8 @@ async fn world(judge_kind: Judge, timeout_secs: u64) -> Option<World> {
             caller("system:prometheus", CallerKind::System, "scrape-token", &["read:all"], Some(&[])),
         ],
         reap_after_secs: 600,
+        schedules: Vec::new(),
+        schedule_caller: None,
         skills_dir: None,
     };
     let guard = Guard::new(guard_cfg).unwrap().with_metrics(store.metrics().clone());

@@ -95,6 +95,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-observer"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "k8s-openapi",
+ "kube",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "sqlx",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "agents-runner"
 version = "0.1.0"
 dependencies = [

@@ -82,6 +82,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind = cfg.bind.clone();
     orch.store.metrics().set_process_info("control");
     tokio::spawn(verify_audit_loop(orch.store.clone(), AUDIT_VERIFY_EVERY));
+    // Scheduled agents: parse the cron expressions now (a bad one fails at
+    // startup), then tick every minute and spawn whatever is due, as the
+    // configured schedule caller.
+    let mut entries = agents_control::schedule::parse_all(&cfg.schedules).map_err(|e| format!("schedules: {e}"))?;
+    if !entries.is_empty() {
+        let id = cfg.schedule_caller.clone().ok_or("schedules are set but schedule_caller is not")?;
+        let caller = cfg.callers.iter().find(|c| c.id == id).cloned().ok_or_else(|| format!("schedule_caller {id} is not in callers"))?;
+        let sch = orch.clone();
+        tokio::spawn(async move {
+            let mut last = vec![None; entries.len()];
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let n = agents_control::schedule::tick(&sch, &caller, &mut entries, time::OffsetDateTime::now_utc(), &mut last).await;
+                if n > 0 {
+                    tracing::info!(spawned = n, "scheduled spawns");
+                }
+            }
+        });
+    }
     let (reaper, reap_after) = (orch.clone(), cfg.reap_after_secs);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));

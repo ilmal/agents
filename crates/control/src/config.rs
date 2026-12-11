@@ -38,6 +38,13 @@ pub struct Config {
     /// long after its result arrived (its logs go with the pod).
     #[serde(default = "default_reap_after")]
     pub reap_after_secs: u32,
+    /// Agents spawned on a schedule, as `schedule_caller`. Empty: none.
+    #[serde(default)]
+    pub schedules: Vec<crate::schedule::Schedule>,
+    /// The caller a scheduled spawn is attributed to. It must exist in
+    /// `callers` and be allowed the templates the schedules name.
+    #[serde(default)]
+    pub schedule_caller: Option<CallerId>,
 }
 
 fn default_reap_after() -> u32 {

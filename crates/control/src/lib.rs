@@ -10,6 +10,7 @@ pub mod gateway;
 pub mod guard_client;
 pub mod metrics;
 pub mod orchestrator;
+pub mod schedule;
 pub mod skills;
 pub mod skills_snapshot;
 pub mod spawner;
