@@ -6,6 +6,7 @@
 #   docker build --target mcp     -t agents-mcp     .   # the MCP door
 #   docker build --target fetcher -t agents-fetcher .   # the one pod with internet
 #   docker build --target workstation -t agents-workstation .   # the one pod with a shell
+#   docker build --target observer -t agents-observer .   # read-only facts for monitoring agents
 # All run as non-root on distroless with one binary each.
 
 FROM rust:1.100-slim-bookworm AS build
@@ -70,6 +71,13 @@ ENV BIND=0.0.0.0:8080
 EXPOSE 8080
 USER 65532:65532
 ENTRYPOINT ["/app/agents-workstation"]
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS observer
+COPY --from=build /src/target/release/agents-observer /app/agents-observer
+ENV BIND=0.0.0.0:8080
+EXPOSE 8080
+USER 65532:65532
+ENTRYPOINT ["/app/agents-observer"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS runner
 COPY --from=build /src/target/release/agents-runner /app/agents-runner
