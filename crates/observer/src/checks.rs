@@ -35,6 +35,14 @@ pub enum CheckConfig {
         #[serde(default = "default_timeout")]
         timeout_secs: u64,
     },
+    /// The age of the newest file under each configured directory. A backup
+    /// that quietly stopped is visible as an age past `max_age_hours`.
+    BackupFreshness {
+        /// Directories to inspect.
+        paths: Vec<String>,
+        /// Age beyond which a directory is stale.
+        max_age_hours: u64,
+    },
     /// A read-only SQL query against a configured database, returning at most
     /// `limit` rows. The query is fixed by the operator.
     Sql {
@@ -64,6 +72,7 @@ pub async fn run(cfg: &CheckConfig, client: &kube::Client, http: &reqwest::Clien
         CheckConfig::ClusterHealth => cluster_health(client).await,
         CheckConfig::CrashLoop { namespaces, log_lines } => crash_loop(client, namespaces, *log_lines).await,
         CheckConfig::Storage => storage(client).await,
+        CheckConfig::BackupFreshness { paths, max_age_hours } => backup_freshness(paths, *max_age_hours),
         CheckConfig::HttpProbe { url, expect, timeout_secs } => http_probe(http, url, *expect, *timeout_secs).await,
         CheckConfig::Sql { url_file, query } => sql(url_file, query).await,
     }
@@ -142,6 +151,43 @@ async fn storage(client: &kube::Client) -> CheckResult {
     Ok(json!({ "nodes": out }))
 }
 
+/// The newest modification time under each path, and whether it is fresh.
+#[allow(clippy::unnecessary_wraps)] // kept Result to match the other checks
+fn backup_freshness(paths: &[String], max_age_hours: u64) -> CheckResult {
+    let now = std::time::SystemTime::now();
+    let window = Duration::from_secs(max_age_hours.saturating_mul(3600));
+    let mut out = Vec::new();
+    for path in paths {
+        let newest = newest_mtime(std::path::Path::new(path), 0);
+        let (age_hours, fresh) = match newest {
+            Some(t) => {
+                let age = now.duration_since(t).unwrap_or_default();
+                (Some(age.as_secs_f64() / 3600.0), age <= window)
+            }
+            None => (None, false),
+        };
+        out.push(json!({ "path": path, "age_hours": age_hours, "fresh": fresh, "max_age_hours": max_age_hours }));
+    }
+    Ok(json!({ "backups": out }))
+}
+
+/// The newest mtime under `p`, depth-limited so a huge tree cannot stall it.
+fn newest_mtime(p: &std::path::Path, depth: u32) -> Option<std::time::SystemTime> {
+    if depth > 4 {
+        return None;
+    }
+    let meta = std::fs::metadata(p).ok()?;
+    let mut newest = if meta.is_file() { meta.modified().ok() } else { None };
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(p).ok()?.flatten() {
+            if let Some(t) = newest_mtime(&entry.path(), depth + 1) {
+                newest = Some(newest.map_or(t, |cur| cur.max(t)));
+            }
+        }
+    }
+    newest
+}
+
 async fn http_probe(http: &reqwest::Client, url: &str, expect: u16, timeout_secs: u64) -> CheckResult {
     let started = std::time::Instant::now();
     let sent = http.get(url).timeout(Duration::from_secs(timeout_secs)).send().await;
@@ -165,7 +211,15 @@ async fn sql(url_file: &str, query: &str) -> CheckResult {
     for row in rows.iter().take(100) {
         let mut obj = serde_json::Map::new();
         for (i, col) in row.columns().iter().enumerate() {
-            let v: Value = row.try_get::<Option<String>, _>(i).ok().flatten().map_or(Value::Null, Value::String);
+            // Try the common typed columns first, then fall back to text, so a
+            // count or a timestamp is not silently turned into a string.
+            let v: Value = if let Ok(n) = row.try_get::<Option<i64>, _>(i) {
+                n.map_or(Value::Null, Into::into)
+            } else if let Ok(f) = row.try_get::<Option<f64>, _>(i) {
+                serde_json::Number::from_f64(f.unwrap_or_default()).map_or(Value::Null, Value::Number)
+            } else {
+                row.try_get::<Option<String>, _>(i).ok().flatten().map_or(Value::Null, Value::String)
+            };
             obj.insert(col.name().to_owned(), v);
         }
         out.push(Value::Object(obj));
