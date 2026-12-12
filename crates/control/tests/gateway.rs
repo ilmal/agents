@@ -413,6 +413,15 @@ async fn result_finishes_the_run_once() {
 }
 
 #[tokio::test]
+async fn a_result_that_says_error_marks_the_run_failed() {
+    let Some(w) = world(10_000).await else { return };
+    let (s, _) = call(&w.app, Some("agent-token"), "/v1/result", Some(json!({"result": {"status": "error", "error": "model: gateway answered 502"}}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let row = w.gw.store.agent(&w.agent).await.unwrap().unwrap();
+    assert_eq!(row.status, "failed", "an error result must not read as a finished run");
+}
+
+#[tokio::test]
 async fn stalls_alert_once_and_clear_on_the_next_call() {
     let Some(w) = world(10_000).await else { return };
     let owner = sqlx::PgPool::connect(&w.db_url).await.unwrap();

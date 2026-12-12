@@ -684,12 +684,18 @@ impl Store {
         agent: &str,
         result: &serde_json::Value,
     ) -> Result<bool, StoreError> {
+        // A result that carries an error is a failed run, not a finished one:
+        // otherwise a crashed run is indistinguishable from a successful one
+        // everywhere the status is read.
+        let failed = result.get("status").and_then(serde_json::Value::as_str) == Some("error");
+        let status = if failed { "failed" } else { "done" };
         let n = sqlx::query(
-            "UPDATE agents SET result = $2, status = 'done', finished_at = now(), updated_at = now()
+            "UPDATE agents SET result = $2, status = $3, finished_at = now(), updated_at = now()
              WHERE id = $1 AND status = 'running'",
         )
         .bind(agent)
         .bind(result)
+        .bind(status)
         .execute(&self.pool)
         .await?
         .rows_affected();
