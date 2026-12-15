@@ -102,6 +102,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    // Follow-up chaining: an agent that finished with a follow_up request gets
+    // the named template spawned as the configured chainer caller, through the
+    // same gates. Nothing here widens access: the chainer's own allowlist is
+    // the boundary, and chainer-started agents are never chained again.
+    if let Some(fid) = cfg.follow_up_caller.clone() {
+        if let Some(chainer) = cfg.callers.iter().find(|c| c.id == fid).cloned() {
+            let chain = orch.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    tick.tick().await;
+                    let n = agents_control::follow_up::tick(&chain, &chainer).await;
+                    if n > 0 {
+                        tracing::info!(chained = n, "follow-up agents spawned");
+                    }
+                }
+            });
+        } else {
+            tracing::warn!(caller = %fid, "follow_up_caller is not in callers; chaining disabled");
+        }
+    }
     let (reaper, reap_after) = (orch.clone(), cfg.reap_after_secs);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));

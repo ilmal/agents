@@ -45,6 +45,12 @@ pub struct Config {
     /// `callers` and be allowed the templates the schedules name.
     #[serde(default)]
     pub schedule_caller: Option<CallerId>,
+    /// When an agent finishes with a `follow_up` block in its result, the
+    /// named template is spawned as this caller. The caller's own template
+    /// allowlist is the hard boundary on what can be chained. Absent: no
+    /// chaining.
+    #[serde(default)]
+    pub follow_up_caller: Option<CallerId>,
 }
 
 fn default_reap_after() -> u32 {

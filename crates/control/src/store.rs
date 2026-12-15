@@ -702,6 +702,43 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Agents that finished recently carrying a `follow_up` request, that were
+    /// not themselves started by the chainer (so chains cannot loop).
+    pub async fn pending_follow_ups(
+        &self,
+        chainer: &str,
+    ) -> Result<Vec<(String, serde_json::Value)>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, result->'answer'->'follow_up' AS fu FROM agents
+             WHERE status IN ('done','failed')
+               AND finished_at > now() - interval '30 minutes'
+               AND caller <> $1
+               AND result->'answer'->'follow_up' IS NOT NULL",
+        )
+        .bind(chainer)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for r in rows {
+            let id: String = r.try_get("id")?;
+            let fu: serde_json::Value = r.try_get("fu")?;
+            out.push((id, fu));
+        }
+        Ok(out)
+    }
+
+    /// Whether this agent+template pair has already been chained.
+    pub async fn follow_up_chained(&self, agent: &str, template: &str) -> Result<bool, StoreError> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit WHERE agent = $1 AND event = 'agent.follow_up' AND detail->>'template' = $2",
+        )
+        .bind(agent)
+        .bind(template)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n > 0)
+    }
+
     /// The stored result, if any.
     pub async fn result(&self, agent: &str) -> Result<Option<serde_json::Value>, StoreError> {
         let r: Option<Option<serde_json::Value>> =

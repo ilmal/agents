@@ -6,6 +6,7 @@
 pub mod api;
 pub mod classifier;
 pub mod config;
+pub mod follow_up;
 pub mod gateway;
 pub mod guard_client;
 pub mod metrics;

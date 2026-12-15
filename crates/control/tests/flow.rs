@@ -159,6 +159,7 @@ async fn world(with_guard: bool) -> Option<World> {
         reap_after_secs: 600,
         schedules: Vec::new(),
         schedule_caller: None,
+        follow_up_caller: None,
         skills_dir: None,
     };
     let orch = Arc::new(Orchestrator {
