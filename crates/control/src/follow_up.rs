@@ -53,7 +53,18 @@ pub async fn chain_one(
         caller_identity: caller.identity(),
         requested_capabilities: vec![],
     };
-    let outcome = match orch.spawn(caller, req).await {
+    let spawned = match orch.spawn(caller, req).await {
+        // A Denied result still writes an audit row — but as a refusal, so the
+        // dedup does not mistake a failed chain for a completed one and skip
+        // every retry.
+        Ok(r) if matches!(r, crate::orchestrator::SpawnResult::Denied { .. }) => {
+            let _ = orch
+                .store
+                .audit("control", Some(from_agent), "agent.follow_up_denied",
+                       json!({ "template": template, "result": format!("{r:?}").chars().take(200).collect::<String>() }))
+                .await;
+            return Ok("denied by the gates".into());
+        }
         Ok(r) => format!("{r:?}").chars().take(160).collect(),
         Err(e) => return Err(e.to_string()),
     };
@@ -63,10 +74,10 @@ pub async fn chain_one(
             "control",
             Some(from_agent),
             "agent.follow_up",
-            json!({ "template": template, "result": outcome }),
+            json!({ "template": template, "result": spawned }),
         )
         .await;
-    Ok(outcome)
+    Ok(spawned)
 }
 
 /// One pass: chain every pending follow-up. Returns how many were spawned.
