@@ -730,7 +730,8 @@ impl Store {
     /// Whether this agent+template pair has already been chained.
     pub async fn follow_up_chained(&self, agent: &str, template: &str) -> Result<bool, StoreError> {
         let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM audit WHERE agent = $1 AND event = 'agent.follow_up' AND detail->>'template' = $2",
+            // audit.detail is stored as text, so cast before the json operator.
+            "SELECT count(*) FROM audit WHERE agent = $1 AND event = 'agent.follow_up' AND detail::jsonb->>'template' = $2",
         )
         .bind(agent)
         .bind(template)
