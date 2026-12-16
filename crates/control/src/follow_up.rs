@@ -38,10 +38,13 @@ pub async fn chain_one(
     {
         return Ok("already chained".into());
     }
-    let task = fu
-        .get("task")
-        .cloned()
-        .unwrap_or_else(|| json!({ "task": format!("Follow-up to run {from_agent}, which reported findings that need a closer look.") }));
+    // The model writes `task` as a plain string; the spawn request needs a
+    // payload object, so wrap it. An object passes through unchanged.
+    let task = match fu.get("task") {
+        Some(v) if v.is_object() => v.clone(),
+        Some(v) => json!({ "task": v }),
+        None => json!({ "task": format!("Follow-up to run {from_agent}, which reported findings that need a closer look.") }),
+    };
     let req = agents_core::model::SpawnRequest {
         template_id: agents_core::ids::TemplateId::new(&template).map_err(|e| e.to_string())?,
         task_payload: task,
