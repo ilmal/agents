@@ -243,10 +243,10 @@ const utc=iso=>{const t=Date.parse(iso);return isNaN(t)?String(iso||'—'):new D
 const clock=d=>d.toISOString().slice(11,19)+' UTC';
 const short=h=>h?String(h).slice(0,6)+'…'+String(h).slice(-2):'—';
 function ageOf(iso){if(!iso)return '—';const t=Date.parse(iso);if(isNaN(t))return '—';const d=Math.max(0,(Date.now()-t)/1000);if(d<60)return Math.floor(d)+'s';if(d<3600)return Math.floor(d/60)+'m';if(d<86400)return Math.floor(d/3600)+'h';return Math.floor(d/86400)+'d'}
-const ICON={overview:'<path d="M4 13h6V4H4zM14 20h6v-9h-6zM4 20h6v-3H4zM14 7h6V4h-6z"/>',agents:'<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/>',runs:'<path d="M5 4l14 8-14 8z"/>',approvals:'<path d="M12 3l8 4v5c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V7z"/><path d="M9 12l2 2 4-4"/>',callers:'<path d="M8 4v6M16 4v6M6 10h12v3a6 6 0 01-12 0zM12 19v2"/>',audit:'<path d="M6 3h9l3 3v15H6z"/><path d="M9 9h6M9 13h6M9 17h4"/>'};
+const ICON={fleet:'<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/>',overview:'<path d="M4 13h6V4H4zM14 20h6v-9h-6zM4 20h6v-3H4zM14 7h6V4h-6z"/>',agents:'<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/>',runs:'<path d="M5 4l14 8-14 8z"/>',approvals:'<path d="M12 3l8 4v5c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V7z"/><path d="M9 12l2 2 4-4"/>',callers:'<path d="M8 4v6M16 4v6M6 10h12v3a6 6 0 01-12 0zM12 19v2"/>',audit:'<path d="M6 3h9l3 3v15H6z"/><path d="M9 9h6M9 13h6M9 17h4"/>'};
 const ALERT='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.5"/></svg>';
-const VIEWS=[['overview','Overview'],['agents','Agents'],['runs','Runs'],['approvals','Approvals'],['callers','Callers'],['audit','Audit log']];
-const WHAT={templates:'Templates',runs:'Runs',approvals:'Approvals',audit:'Audit log'};
+const VIEWS=[['overview','Overview'],['fleet','Fleet'],['agents','Agents'],['runs','Runs'],['approvals','Rejections'],['callers','Callers'],['audit','Audit log']];
+const WHAT={templates:'Templates',runs:'Runs',approvals:'Rejections',audit:'Audit log'};
 const LIVE=['starting','running','parked'];
 const ENDED=['done','killed','failed','denied'];
 const DECISION=new Map([['spawn.allow',0],['tool.call',0],['spawn.deny',1],['tool.deny',1],['spawn.park',2],['tool.park',2]]);
@@ -256,7 +256,7 @@ const bad=(k,what)=>`<div class="empty bad">Could not load ${what}: ${esc(ERR[k]
 const P=t=>`<p style="margin:0;font-size:13px;color:var(--ink2)">${t}</p>`;
 
 /* ---------- state ---------- */
-let TPL=null,RUNS=null,APPROVALS=null,AUDIT=null,AUDITM=null,CHAIN=null,CHART=null;
+let TPL=null,RUNS=null,APPROVALS=null,AUDIT=null,AUDITM=null,CHAIN=null,CHART=null,FLEETD=new Map(),FLEETF=new Set(),ENDW=new Map(),ENDF=new Set();
 let ERR={},LOADED=false,LOADING=false,UPDATED=null,FLASH=null,LASTVIEW='';
 let sel=null,sort={},runF='all',agF='all',agQ='',runQ='',auQ='',VIS=[];
 let TS=null,DRAFT='',SENDING=false,POLLING=false;
@@ -440,6 +440,81 @@ function drawHours(){
 }
 
 const hc=s=>({done:'',failed:'n',denied:'n',killed:'k',parked:'e',running:'r',starting:'r'}[s]??'x');
+
+/* ---------- fleet: what each scheduled agent last did ---------- */
+const SCHEDULED=['fleet-status','crashloop-triage','capacity-guard','backup-verify','run-reviewer','test-gate','design-drift','lead-outreach-audit','shell-report'];
+function arr(x){return Array.isArray(x)?x:(x&&typeof x==='object'?Object.values(x):[])}
+function shortJ(v,n){const s=typeof v==='string'?v:JSON.stringify(v);return s.length>n?s.slice(0,n-1)+'…':s}
+/* Pull the parts of an agent's answer the Fleet view cares about, whatever
+   shape it chose, rather than trusting one exact schema. */
+function digest(ans){
+ const a=(ans&&typeof ans==='object')?ans:{};
+ const findings=arr(a.findings).concat(arr(a.problems)).concat(arr(a.verdicts)).map(f=>typeof f==='string'?f:(f.claim||f.reason||f.pod||JSON.stringify(f))).filter(Boolean);
+ const follow=a.follow_up?[shortJ(a.follow_up,120)]:[];
+ const blocked=arr(a.blocked).map(b=>typeof b==='string'?b:JSON.stringify(b));
+ const headline=typeof a.headline==='string'?a.headline:(typeof a.summary==='string'?a.summary:(typeof a.gate==='string'?('gate: '+a.gate):(typeof ans==='string'?ans:'')));
+ const clean=headline?null:(findings.length?null:'nothing to report');
+ return {findings,follow,blocked,headline:shortJ(headline||clean||'',260)};
+}
+function fleet(){
+ const intro=`<h1>Fleet</h1><p class="sub">Every scheduled agent, what it last ran, what it found, and what it asked for next. Click a card to open its latest run.</p>`;
+ if(!TPL)return intro+bad('templates','templates');
+ if(!RUNS)return intro+bad('runs','runs');
+ const ids=SCHEDULED.filter(id=>TPL.some(t=>t.id===id)).concat(TPL.map(t=>t.id).filter(id=>!SCHEDULED.includes(id)));
+ return intro+`<div class="cards">${ids.map(id=>{
+  const t=TPL.find(x=>x.id===id)||{id,tier:'',tools:[],desc:'',runtime:''};
+  const rs=RUNS.filter(r=>r.agent===id);
+  const last=rs[0];
+  const d=(last&&FLEETD.get(last.id))||null;
+  const running=rs.some(r=>r.status==='running'||r.status==='starting');
+  const lastLine=last?`<a href="#runs" data-sel="${esc(last.id)}" class="m">${esc(last.id)}</a> <span class="dim">${esc(ageOf(last.created))} ago</span> ${pill('s-'+last.status,last.status)}`:'<span class="dim">never ran</span>';
+  let body='<div class="ds dim">'+(last?'loading its report…':'—')+'</div>';
+  if(d&&d.err)body=`<div class="ds dim">report unavailable: ${esc(d.err)}</div>`;
+  else if(d&&d.dig){
+   const g=d.dig;
+   const find=g.findings.length?`<ul class="fl">${g.findings.slice(0,5).map(f=>`<li>${esc(shortJ(f,140))}</li>`).join('')}${g.findings.length>5?`<li class="dim">+${g.findings.length-5} more</li>`:''}</ul>`:'';
+   const head=g.headline?`<div class="ds">${esc(g.headline)}</div>`:'';
+   const fol=g.follow.length?`<div class="ds"><span style="color:var(--esc)">→ started:</span> ${g.follow.map(x=>{try{const o=typeof x==='string'&&x.startsWith('{')?JSON.parse(x):x;return esc(o&&o.template?o.template:shortJ(x,60))}catch(e){return esc(shortJ(x,60))}}).join(', ')}</div>`:'';
+   const blk=g.blocked.length?`<div class="ds"><span style="color:var(--no)">✕ couldn’t:</span> ${g.blocked.slice(0,3).map(b=>esc(shortJ(b,110))).join('; ')}</div>`:'';
+   body=head+find+fol+blk;
+  }
+  const hist=rs.length?rs.slice(0,8).reverse().map(r=>`<i class="${hc(r.status)}" title="${esc(r.id+' · '+r.status)}"></i>`).join(''):'<span class="dim">no runs</span>';
+  return `<div class="card">
+  <div class="hd"><span class="dot ${running?'run':'off'}"></span><b>${esc(t.id)}</b>${tierP(t.tier)}</div>
+  <dl class="kv2"><dt>Last run</dt><dd>${lastLine}</dd><dt>Recent</dt><dd><span class="hist">${hist}</span></dd></dl>
+  ${body}
+  <div class="ft"><span class="m dim">${esc(t.runtime||'')}</span><button class="b sm" data-run="${esc(t.id)}">Run now</button></div>
+ </div>`}).join('')}</div>`;
+}
+/* Fetch a run's result once, for the Fleet cards. */
+async function fleetDetail(r){
+ if(FLEETF.has(r.id))return; FLEETF.add(r.id);
+ try{const d=await api('/v1/agents/'+enc(r.id));FLEETD.set(r.id,{dig:digest(d.result&&d.result.answer!==undefined?d.result.answer:d.result),err:''})}
+ catch(e){FLEETD.set(r.id,{dig:null,err:e.message})}
+ if(location.hash.slice(1)==='fleet')render();
+}
+/* Fetch why an ended run stopped, once per run. The runs list has no result,
+   and an ended run without its error is not reviewable. */
+async function endWhy(r){
+ if(ENDF.has(r.id))return; ENDF.add(r.id);
+ try{const d=await api('/v1/agents/'+enc(r.id));
+  const res=d.result;
+  const why=res?(typeof res.error==='string'?res.error:(typeof res.answer==='string'?res.answer.slice(0,220):(typeof res.answer==='object'&&res.answer?(res.answer.error||''):('')))):''; 
+  ENDW.set(r.id,{why:String(why||'')})}
+ catch(e){ENDW.set(r.id,{why:''})}
+ if(location.hash.slice(1)==='approvals')render();
+}
+function loadEnds(){
+ if(!RUNS||!LOADED||location.hash.slice(1)!=='approvals')return;
+ for(const r of RUNS){ if(['failed','killed','denied'].includes(r.status)&&!ENDW.has(r.id)) endWhy(r); }
+}
+
+function loadFleet(){
+ if(!RUNS||!LOADED||location.hash.slice(1)!=='fleet')return;
+ const seen=new Set();
+ for(const r of RUNS){ if(seen.has(r.agent))continue; seen.add(r.agent); fleetDetail(r); }
+}
+
 function agents(){
  const intro=`<h1>Agents</h1><p class="sub">The templates this dashboard may see, with how their recent runs went. Templates are edited in the repo, not here.</p>`;
  if(!TPL)return intro+bad('templates','templates');
@@ -531,12 +606,23 @@ function transcript(t){
  return {label,err,hidden,items};
 }
 
-function approvals(){
- const intro=`<h1>Approvals</h1><p class="sub">Spawns and tool calls the gates parked for a person. They stay parked until an operator decides.</p>
- <div class="note">${ALERT}<span>This dashboard can read approvals but not decide them: approving grants access a gate refused. An operator decides with <code>agentsctl approve ID</code> or <code>agentsctl deny ID</code>.</span></div>`;
- if(!APPROVALS)return intro+bad('approvals','approvals');
- if(!APPROVALS.length)return intro+'<div class="empty">No approvals are waiting.</div>';
- return intro+`<div class="aq">${APPROVALS.map(a=>`<div class="pn aqi ${a.level==='critical'?'crit':''}"><div class="ph">${tierP(a.level)}<span class="m" style="color:var(--hi);text-transform:none;letter-spacing:0;font-size:13px">${esc(a.tool)}</span><span class="r m dim">waiting ${esc(ageOf(a.created))}</span></div><div class="pb"><div class="m dim">${esc(a.kind)} · ${a.run?esc(a.run):'no agent'}</div><pre class="j">${hlj(a.args)}</pre><div class="why"><span>Why it's here:</span> ${esc(a.why)}</div></div><div class="ft"><span class="m dim">approval ${esc(a.id)}</span>${a.run&&RUNS&&RUNS.some(r=>r.id===a.run)?`<a href="#runs" data-sel="${esc(a.run)}" style="margin-left:auto">Open run</a>`:''}</div></div>`).join('')}</div>`}
+/* ---------- rejections & crashes: the things worth a person's attention ---------- */
+function rejections(){
+ const intro=`<h1>Rejections &amp; crashes</h1><p class="sub">Runs the system stopped, and requests it refused. These are the places to check whether a gate overreacted or an agent was being steered somewhere it should not go.</p>`;
+ if(!RUNS)return intro+bad('runs','runs');
+ const ended=RUNS.filter(r=>['failed','killed','denied'].includes(r.status));
+ const denied=(AUDIT||[]).filter(e=>e.event==='spawn.deny'||e.event==='tool.deny').slice(-40).reverse();
+ const parked=APPROVALS||[];
+ const rowEnded=ended.length?ended.slice(0,25).map(r=>{const w=ENDW.get(r.id);const why=w?w.why:'';return `<div class="li click" data-sel="${esc(r.id)}"><span class="dot no"></span><b class="m" style="color:var(--hi)">${esc(r.agent)}</b>${pill('s-'+r.status,r.status)}<span class="m dim">${esc(r.id)}</span><span class="r dim">${esc(ageOf(r.created))} ago</span>${why?`<p>${esc(shortJ(why,200))}</p>`:(w?'':'<p class="dim">reading why…</p>')}</div>`}).join(''):'<div class="li dim">No failed, killed or denied runs. The fleet is running clean.</div>';
+ const rowDenied=denied.length?denied.map(e=>{const d=e.detail||{};const who=d.caller||(e.agent||'');const what=e.event==='tool.deny'?(d.tool||'tool call'):('spawn '+(d.template||d.failed&&d.failed.join(',')||''));const why=reasonOf(d)||shortJ(d,160);return `<div class="li"><span class="dot es"></span><b class="m" style="color:var(--hi)">${esc(String(what))}</b><span class="m dim">${esc(String(who))}</span><span class="r dim">${esc(ageOf(e.at))} ago</span><p>${esc(shortJ(why,200))}</p></div>`}).join(''):'<div class="li dim">Nothing was refused in the recent audit window.</div>';
+ const rowParked=parked.length?parked.map(a=>`<div class="li"><span class="dot es"></span><b class="m" style="color:var(--hi)">${esc(a.tool)}</b><span class="m dim">${esc(a.kind)} · ${a.run?esc(a.run):'no agent'}</span><span class="r dim">waiting ${esc(ageOf(a.created))}</span><p>${esc(a.why)}</p></div>`).join(''):'<div class="li dim">No approvals waiting. Scheduled agents run without asking; only a person-driven critical action would appear here.</div>';
+ return intro+
+ `<div class="pn"><div class="ph"><span class="dot no"></span><b>Stopped runs</b><span class="r m dim">${ended.length}</span></div><div class="pb">${rowEnded}</div></div>
+  <div class="pn" style="margin-top:14px"><div class="ph"><span class="dot es"></span><b>Refused requests</b><span class="r m dim">${denied.length} in the loaded window</span></div><div class="pb">${rowDenied}</div></div>
+  <div class="pn" style="margin-top:14px"><div class="ph"><span class="dot es"></span><b>Waiting on a person</b><span class="r m dim">${parked.length}</span></div><div class="pb">${rowParked}</div>
+  <div class="note">${ALERT}<span>The dashboard cannot decide an approval; an operator does it with <code>agentsctl approve ID</code> or <code>agentsctl deny ID</code>.</span></div></div>`+
+ `<p class="dim" style="font-size:12px;margin-top:12px">Refused requests come from the loaded audit window; the Audit tab has the full chain. A failed run carries its own error message where it has one.</p>`;
+}
 
 function callers(){
  const intro=`<h1>Callers</h1><p class="sub">Who started agents, as far as the control plane's records show. Callers and their tokens are configured in the control plane and rotated by the operator out of band; this page can neither list nor change them.</p>`;
@@ -562,7 +648,7 @@ function auditV(){
 const notFound=v=>`<div class="nf"><b>404</b><h1>No view called “${esc(v)}”</h1><p class="sub" style="margin:8px auto 18px">Pick one of the tabs above.</p><a class="b pri" href="#overview" style="display:inline-flex;align-items:center;text-decoration:none">Back to overview</a></div>`;
 
 /* ---------- render ---------- */
-const R={overview,agents,runs,approvals,callers,audit:auditV};
+const R={overview,fleet,agents,runs,approvals:rejections,callers,audit:auditV};
 function notices(){
  let h='';
  const failed=Object.keys(WHAT).filter(k=>ERR[k]);
@@ -584,6 +670,8 @@ function render(){
  $('#main').innerHTML=!LOADED?'<div class="empty">Loading from the control plane…</div>':known?R[v]():notFound(v0);
  $('#footmsg').textContent='Live data from the control plane, read through this server. Lists refresh every 15 seconds and an open run every 2.'+(UPDATED?' Last refresh '+clock(UPDATED)+'.':'');
  if(LOADED&&known&&v==='overview')drawHours();
+ if(LOADED&&known&&v==='fleet')loadFleet();
+ if(LOADED&&known&&v==='approvals')loadEnds();
  if(keep){const el=$('#'+keep.id);if(el){el.focus();try{el.setSelectionRange(keep.s,keep.e)}catch(e){}}}
  const ni=$('.insp');if(ni&&sc)ni.scrollTop=sc.end?ni.scrollHeight:sc.t;
  if(LASTVIEW===v)window.scrollTo(0,y);
