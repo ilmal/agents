@@ -256,7 +256,7 @@ const bad=(k,what)=>`<div class="empty bad">Could not load ${what}: ${esc(ERR[k]
 const P=t=>`<p style="margin:0;font-size:13px;color:var(--ink2)">${t}</p>`;
 
 /* ---------- state ---------- */
-let TPL=null,RUNS=null,APPROVALS=null,AUDIT=null,AUDITM=null,CHAIN=null,CHART=null,FLEETD=new Map(),FLEETF=new Set(),ENDW=new Map(),ENDF=new Set();
+let TPL=null,RUNS=null,APPROVALS=null,AUDIT=null,AUDITM=null,CHAIN=null,CHART=null,FLEETD=new Map(),FLEETF=new Set(),ENDW=new Map(),ENDF=new Set(),FOPEN=null,FSTEPS=new Map();
 let ERR={},LOADED=false,LOADING=false,UPDATED=null,FLASH=null,LASTVIEW='';
 let sel=null,sort={},runF='all',agF='all',agQ='',runQ='',auQ='',VIS=[];
 let TS=null,DRAFT='',SENDING=false,POLLING=false;
@@ -479,13 +479,62 @@ function fleet(){
    body=head+find+fol+blk;
   }
   const hist=rs.length?rs.slice(0,8).reverse().map(r=>`<i class="${hc(r.status)}" title="${esc(r.id+' · '+r.status)}"></i>`).join(''):'<span class="dim">no runs</span>';
+  const open=FOPEN===id;
+  const steps=open&&last?FSTEPS.get(last.id):null;
+  let stepsHtml='';
+  if(open){
+   if(steps===undefined)stepsHtml='<div class="ds dim">reading the run transcript…</div>';
+   else if(!steps.length)stepsHtml='<div class="ds dim">no steps recorded</div>';
+   else stepsHtml='<div class="steps">'+steps.map(st=>'<div class="st"><span class="m dim">'+st.dur+'s</span><b class="m">'+esc(st.tool)+'</b>'+(st.args?'<span class="m dim">'+esc(st.args)+'</span>':'')+'</div>').join('')+'</div>';
+   const kids=childrenOf(last.id);
+   if(kids.length)stepsHtml+='<div class="ds"><span style="color:var(--esc)">chain:</span> '+kids.map(k=>k.child?'<a href="#runs" data-sel="'+esc(k.child)+'">'+esc(k.template)+' → '+esc(k.child)+'</a>':esc(k.template)).join(', ')+'</div>';
+  }
   return `<div class="card">
   <div class="hd"><span class="dot ${running?'run':'off'}"></span><b>${esc(t.id)}</b>${tierP(t.tier)}</div>
   <dl class="kv2"><dt>Last run</dt><dd>${lastLine}</dd><dt>Recent</dt><dd><span class="hist">${hist}</span></dd></dl>
   ${body}
-  <div class="ft"><span class="m dim">${esc(t.runtime||'')}</span><button class="b sm" data-run="${esc(t.id)}">Run now</button></div>
+  <div class="ft"><button class="b sm" data-fexp="${esc(id)}">${open?'Hide':'What it did'}</button><span class="m dim">${esc(t.runtime||'')}</span><button class="b sm pri" data-run="${esc(t.id)}">Run now</button></div>
+  ${open?stepsHtml:''}
  </div>`}).join('')}</div>`;
 }
+/* Turn a run's transcript into a step list: each model turn with the tool it
+   called and the wall time it consumed, plus the follow-up it spawned. */
+function stepsOf(msgs){
+ const out=[];const m=msgs||[];
+ for(let i=0;i<m.length;i++){
+  const x=m[i];
+  if(x.kind==='llm_out'&&x.role==='assistant'){
+   const c=x.content&&x.content.content;
+   let tool=null,args=null;
+   if(typeof c==='string'){try{const o=JSON.parse(c.match(/\{[\s\S]*\}/)?.[0]||c);if(o.tool){tool=o.tool;args=o.arguments}}catch(e){}}
+   else if(c&&typeof c==='object'&&c.tool){tool=c.tool;args=c.arguments}
+   const next=m[i+1];
+   const dur=next?Math.max(0,(Date.parse(next.at)-Date.parse(x.at))/1000):0;
+   out.push({at:x.at,tool:tool||'(final)',args:args?shortJ(args,80):'',dur:Math.round(dur*10)/10});
+  }
+ }
+ return out;
+}
+/* Follow-up children of a run, from the audit: agent.follow_up rows name the
+   template and embed the spawned child's id in the result text. */
+function childrenOf(runId){
+ const out=[];
+ for(const e of AUDIT||[]){
+  if(e.event==='agent.follow_up'&&e.agent===runId){
+   const child=(String(e.detail&&e.detail.result||'').match(/a-[0-9a-f]{8}/)||[])[0];
+   out.push({template:e.detail&&e.detail.template,child:child||''});
+  }
+ }
+ return out;
+}
+async function fleetSteps(r){
+ if(FSTEPS.has(r.id))return;
+ try{const d=await api('/v1/agents/'+enc(r.id)+'/messages');
+  FSTEPS.set(r.id,stepsOf(d.messages||[]));
+ }catch(e){FSTEPS.set(r.id,[])}
+ if(location.hash.slice(1)==='fleet')render();
+}
+
 /* Fetch a run's result once, for the Fleet cards. */
 async function fleetDetail(r){
  if(FLEETF.has(r.id))return; FLEETF.add(r.id);
@@ -805,6 +854,8 @@ document.addEventListener('click',e=>{
  if(rf){runF=rf.dataset.runf;render();return}
  const af=t.closest('[data-agf]');
  if(af){agF=af.dataset.agf;render();return}
+ const fx=t.closest('[data-fexp]');
+ if(fx){const id=fx.dataset.fexp;FOPEN=FOPEN===id?null:id;if(FOPEN){const last=RUNS&&RUNS.find(r=>r.agent===FOPEN);if(last)fleetSteps(last)}render();return}
  const rn=t.closest('[data-run]');
  if(rn){const id=rn.dataset.run;openDlg({title:'Run '+id+'?',body:`<label class="f">Task<textarea id="spT" rows="3" style="width:100%;font:inherit;padding:8px;border-radius:6px;border:1px solid var(--ln);background:var(--bg);color:var(--hi)"></textarea></label>`+P('Goes through the same gates as any spawn: deterministic checks, then the semantic guard. What they refuse is shown here; what they park waits for an operator.'),label:'Start',cls:'pri',ok:async()=>{const task=($('#spT').value||'').trim();if(!task)throw new Error('Describe the task first.');await spawned(await post('/v1/spawn',{template_id:id,task_payload:{task:task,message:task}}))}});return}
 });
