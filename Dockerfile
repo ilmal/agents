@@ -51,6 +51,13 @@ EXPOSE 8080
 USER 65532:65532
 ENTRYPOINT ["/app/agents-fetcher"]
 
+FROM gcr.io/distroless/cc-debian12:nonroot AS attio
+COPY --from=build /src/target/release/agents-attio /app/agents-attio
+ENV BIND=0.0.0.0:8080
+EXPOSE 8080
+USER 65532:65532
+ENTRYPOINT ["/app/agents-attio"]
+
 # The agent's shell needs a real toolset: curl, DNS, TLS and the usual text
 # tools. Installed in its own layer so the runtime is a plain filesystem copy
 # and nothing from the package manager survives into the running pod.

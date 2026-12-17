@@ -174,7 +174,7 @@ async fn run_tool(gw: &Gw, name: &str, args: &Value) -> Result<Value, String> {
 /// No step ceiling: a run ends when the model answers, a person ends it, or
 /// the pod is killed. An exhausted budget pauses and retries rather than
 /// ending the run — ending it stays a person's decision.
-async fn turn(gw: &Gw, messages: &mut Vec<Value>) -> Result<Value, String> {
+async fn turn(gw: &Gw, messages: &mut Vec<Value>, max_tokens: u64) -> Result<Value, String> {
     let mut step = 0_usize;
     loop {
         step += 1;
@@ -182,7 +182,7 @@ async fn turn(gw: &Gw, messages: &mut Vec<Value>) -> Result<Value, String> {
         if let Err(e) = heartbeat {
             eprintln!("heartbeat failed: {e}");
         }
-        let (s, reply) = gw.post("/v1/llm", &json!({ "messages": messages, "max_tokens": 1024 })).await?;
+        let (s, reply) = gw.post("/v1/llm", &json!({ "messages": messages, "max_tokens": max_tokens })).await?;
         if s == 429 {
             eprintln!("token budget exhausted at step {step}; waiting before trying again");
             tokio::time::sleep(BUDGET_PAUSE).await;
@@ -270,6 +270,8 @@ async fn run(gw: &Gw) -> Result<Value, String> {
         return Err(format!("task: gateway answered {status}"));
     }
     let interactive = task.get("interactive").and_then(Value::as_bool).unwrap_or(false);
+    // The task may ask for longer model replies; the gateway caps this anyway.
+    let max_tokens = task.get("max_tokens").and_then(Value::as_u64).map_or(1024, |v| v.clamp(256, 4096));
     // The system prompt travels as the first message: some backends ignore a
     // top-level `system` once `messages` is present.
     let mut messages = vec![
@@ -278,7 +280,7 @@ async fn run(gw: &Gw) -> Result<Value, String> {
     ];
     let (mut after, mut turns) = (0_i64, 0_u32);
     loop {
-        let out = turn(gw, &mut messages).await?;
+        let out = turn(gw, &mut messages, max_tokens).await?;
         turns += 1;
         if !interactive || out.get("status").and_then(Value::as_str) != Some("done") {
             return Ok(out);

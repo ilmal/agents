@@ -1,0 +1,31 @@
+[package]
+name = "agents-attio"
+version = "0.1.0"
+description = "Attio CRM door for agents: read-only meetings, call-recording transcripts and notes behind strict argument checks and a fixed upstream."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "agents-attio"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8.9"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+time = { version = "0.3.44", features = ["formatting", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
+
+[lints]
+workspace = true

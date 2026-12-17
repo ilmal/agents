@@ -541,6 +541,7 @@ async fn task(a: AgentCtx) -> Response {
         "task": a.task,
         "tools": tools,
         "interactive": a.template.interactive,
+        "max_tokens": a.task.get("max_tokens").and_then(Value::as_u64),
     }))
     .into_response()
 }
