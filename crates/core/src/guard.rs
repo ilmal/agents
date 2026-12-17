@@ -72,9 +72,13 @@ pub fn combine(l1_passed: bool, level: Level, l2: Option<Result<GuardReply, Guar
     }
     match l2 {
         None => Outcome::Deny { reason: "L2: guard was not consulted".into() },
-        Some(Err(e)) => Outcome::Deny { reason: format!("L2: {e} (fail closed)") },
+        // Tagged as transport so the history window can tell "the judge was
+        // down" from "the judge refused": only a real refusal is escalation.
+        Some(Err(e)) => Outcome::Deny { reason: format!("L2: transport: {e} (fail closed)") },
         Some(Ok(r)) => match r.verdict {
-            Verdict::Deny => Outcome::Deny { reason: format!("L2: {}", r.reason) },
+            // The judge sometimes prefixes its own reason with "L2: "; strip
+            // that so the denial does not read "L2: L2: ...".
+            Verdict::Deny => Outcome::Deny { reason: format!("L2: {}", r.reason.trim_start_matches("L2: ")) },
             Verdict::Escalate => Outcome::Park { reason: format!("L2 escalated: {}", r.reason) },
             Verdict::Allow if level.needs_human() => Outcome::Park { reason: "critical: needs a person".into() },
             Verdict::Allow => Outcome::Allow,

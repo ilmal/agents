@@ -288,8 +288,11 @@ impl Store {
     /// what escalation looks like, while a caller who stops is not locked out.
     pub async fn recent_attempts(&self, caller: &str, before_id: i64, n: i64, within: i64) -> Result<Vec<serde_json::Value>, StoreError> {
         let rows = sqlx::query(
+            // Transport failures (guard unreachable) are not refusals: they
+            // say nothing about the caller, so they never count as escalation.
             "SELECT at, request, outcome, deny_reason FROM spawn_attempts
              WHERE caller = $1 AND id < $2 AND at > now() - make_interval(secs => $4)
+               AND (outcome NOT LIKE 'deny%' OR deny_reason NOT LIKE '%transport:%')
              ORDER BY id DESC LIMIT $3",
         )
         .bind(caller)
