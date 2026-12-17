@@ -112,6 +112,10 @@ async fn cluster_health(client: &kube::Client) -> CheckResult {
     Ok(json!({ "nodes": out }))
 }
 
+fn restarts_of(statuses: &[k8s_openapi::api::core::v1::ContainerStatus]) -> i32 {
+    statuses.iter().map(|c| c.restart_count).sum()
+}
+
 async fn crash_loop(client: &kube::Client, namespaces: &[String], log_lines: i64) -> CheckResult {
     use k8s_openapi::api::core::v1::Pod;
     let mut bad = Vec::new();
@@ -123,7 +127,15 @@ async fn crash_loop(client: &kube::Client, namespaces: &[String], log_lines: i64
             let phase = p.status.as_ref().and_then(|s| s.phase.clone()).unwrap_or_default();
             let statuses = p.status.as_ref().and_then(|s| s.container_statuses.clone()).unwrap_or_default();
             let crash = statuses.iter().any(|c| c.restart_count > 0 && c.state.as_ref().and_then(|s| s.waiting.as_ref()).and_then(|w| w.reason.as_deref()) == Some("CrashLoopBackOff"));
-            let not_good = !matches!(phase.as_str(), "Running" | "Succeeded") || crash;
+            // A pod that is merely starting (Pending/ContainerCreating) is not
+            // unhealthy yet — and our own freshly-spawned monitoring pods are
+            // exactly that, so counting them would make the check report
+            // itself. Only a pod that is down, or restarting, is unhealthy.
+            let starting = matches!(phase.as_str(), "Pending" | "ContainerCreating")
+                && restarts_of(&statuses) == 0
+                && statuses.iter().all(|c| c.state.as_ref().and_then(|s| s.waiting.as_ref()).and_then(|w| w.reason.as_deref()).is_none_or(|r| r == "ContainerCreating"));
+            let terminal_bad = matches!(phase.as_str(), "Failed" | "Unknown");
+            let not_good = crash || terminal_bad || (!starting && !matches!(phase.as_str(), "Running" | "Succeeded"));
             if !not_good {
                 continue;
             }
@@ -148,15 +160,21 @@ async fn storage(client: &kube::Client) -> CheckResult {
     let mut out = Vec::new();
     for n in &list.items {
         let name = n.metadata.name.clone().unwrap_or_default();
-        let disk = n
-            .status
-            .as_ref()
-            .and_then(|s| s.conditions.as_ref())
-            .and_then(|c| c.iter().find(|c| c.type_ == "DiskPressure" || c.type_ == "MemoryPressure"))
-            .map(|c| c.status.clone());
+        // Report each pressure condition on its own: `find` on an OR returned
+        // whichever came first, so DiskPressure was invisible whenever a node
+        // also carried a MemoryPressure condition.
+        let cond = |kind: &str| {
+            n.status
+                .as_ref()
+                .and_then(|s| s.conditions.as_ref())
+                .and_then(|c| c.iter().find(|c| c.type_ == kind))
+                .map(|c| c.status.clone())
+        };
+        let disk = cond("DiskPressure");
+        let memory = cond("MemoryPressure");
         // Allocatable memory is the one capacity number the API exposes.
         let mem = n.status.as_ref().and_then(|s| s.allocatable.as_ref()).and_then(|a| a.get("memory")).map(|q| q.0.clone());
-        out.push(json!({ "node": name, "disk_or_memory_pressure": disk, "allocatable_memory": mem }));
+        out.push(json!({ "node": name, "disk_pressure": disk, "memory_pressure": memory, "allocatable_memory": mem }));
     }
     Ok(json!({ "nodes": out }))
 }
