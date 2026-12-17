@@ -397,6 +397,18 @@ impl Orchestrator {
                 self.store.metrics().reaper_action("pod_stopped");
             }
         }
+        // A parked agent waits for a person, but a person who never comes
+        // must not leave it parked forever: after two days it is refused.
+        // The spawn attempt outcome is updated too, so the scheduler's slot
+        // accounting and the audit trail agree it never ran.
+        let expired = self.store.parked_expired(48 * 3600).await?;
+        for id in expired {
+            if self.store.transition(&id, &[Status::Parked], Status::Failed).await? {
+                let _ = self.store.audit("control", Some(&id), "agent.park_expired", json!({ "after_hours": 48 })).await;
+                self.store.metrics().reaper_action("park_expired");
+            }
+        }
+
         let mut n = 0;
         for id in self.store.reapable(after_secs).await? {
             let Ok(agent) = AgentId::new(id.clone()) else { continue };

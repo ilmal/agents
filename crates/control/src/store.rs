@@ -237,7 +237,7 @@ impl Store {
         let row = sqlx::query(
             "SELECT
                (SELECT count(*) FROM spawn_attempts WHERE caller = $1 AND at > now() - interval '1 hour') AS hour,
-               (SELECT count(*) FROM agents WHERE caller = $1 AND status IN ('starting','running','parked')) AS live",
+               (SELECT count(*) FROM agents WHERE caller = $1 AND status IN ('starting','running')) AS live",
         )
         .bind(caller)
         .fetch_one(&self.pool)
@@ -408,7 +408,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))").bind(caller).execute(&mut *tx).await?;
-        let live: i64 = sqlx::query_scalar("SELECT count(*) FROM agents WHERE caller = $1 AND status IN ('starting','running','parked')")
+        let live: i64 = sqlx::query_scalar("SELECT count(*) FROM agents WHERE caller = $1 AND status IN ('starting','running')")
             .bind(caller)
             .fetch_one(&mut *tx)
             .await?;
@@ -869,6 +869,17 @@ impl Store {
                ORDER BY COALESCE(finished_at, updated_at) LIMIT 100",
         )
         .bind(f64::from(after_secs))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|r| r.try_get("id").map_err(StoreError::from)).collect()
+    }
+
+    /// Parked agents older than `secs`, for the reaper to refuse.
+    pub async fn parked_expired(&self, secs: u32) -> Result<Vec<String>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id FROM agents WHERE status = 'parked' AND created_at < now() - ($1::float8 * interval '1 second') LIMIT 50",
+        )
+        .bind(f64::from(secs))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(|r| r.try_get("id").map_err(StoreError::from)).collect()
