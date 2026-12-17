@@ -727,6 +727,19 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether a run of `template` was spawned in the last `minutes` minutes
+    /// (any caller), so a chain does not duplicate the scheduler's own run.
+    pub async fn template_spawned_recently(&self, template: &str, minutes: i64) -> Result<bool, StoreError> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agents WHERE template_id = $1 AND created_at > now() - make_interval(mins => $2::int)",
+        )
+        .bind(template)
+        .bind(i32::try_from(minutes).unwrap_or(i32::MAX))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n > 0)
+    }
+
     /// Whether this agent+template pair has already been chained.
     pub async fn follow_up_chained(&self, agent: &str, template: &str) -> Result<bool, StoreError> {
         let n: i64 = sqlx::query_scalar(

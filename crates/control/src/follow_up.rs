@@ -16,6 +16,8 @@ use time::OffsetDateTime;
 use crate::config::CallerConfig;
 use crate::orchestrator::Orchestrator;
 
+/// A chain of the same template within this many minutes of an existing run is skipped.
+const DUPLICATE_WINDOW_MINS: i64 = 30;
 
 
 /// Spawn one follow-up. Returns the outcome string for the audit row.
@@ -37,6 +39,16 @@ pub async fn chain_one(
         .map_err(|e| e.to_string())?
     {
         return Ok("already chained".into());
+    }
+    // Skip a duplicate: the scheduler spawns crashloop-triage nightly anyway,
+    // so a chain that fires around the same time would double the work.
+    if orch
+        .store
+        .template_spawned_recently(&template, DUPLICATE_WINDOW_MINS)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok("duplicate suppressed".into());
     }
     // The model writes `task` as a plain string; the spawn request needs a
     // payload object, so wrap it. An object passes through unchanged.

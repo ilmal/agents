@@ -175,6 +175,13 @@ pub async fn tick(orch: &Arc<Orchestrator>, caller: &CallerConfig, entries: &mut
         if let Some(slot) = last.get_mut(i) {
             *slot = Some(minute_floor);
         }
+        // Skip when this template already ran in the last half hour — typically
+        // a chain from another agent (fleet-status chaining crashloop-triage
+        // ten minutes before the scheduler would run it again).
+        if let Ok(true) = orch.store.template_spawned_recently(e.schedule.template.as_str(), 30).await {
+            let _ = orch.store.audit("control", None, "schedule.skip", json!({ "template": e.schedule.template, "reason": "template ran in the last 30 minutes" })).await;
+            continue;
+        }
         let req = SpawnRequest {
             template_id: e.schedule.template.clone(),
             task_payload: e.schedule.task.clone(),
