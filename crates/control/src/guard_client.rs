@@ -104,7 +104,21 @@ impl Guard {
     /// One judge call, timed and counted. Every failure here is a fail-closed denial downstream.
     async fn ask(&self, kind: GuardKind, data: &serde_json::Value) -> Result<GuardReply, GuardFailure> {
         let start = Instant::now();
-        let answer = self.ask_judge(data).await;
+        let mut answer = self.ask_judge(data).await;
+        // A connection-level failure can be one momentary network blip (live
+        // 2026-12-18: two judge calls dropped inside one window while every
+        // other path was fine, and the resulting fail-closed deny made a
+        // running agent abandon its tool). Retry those briefly before the
+        // denial; timeouts and unparseable replies are final — the judge was
+        // reached and gave an answer.
+        for delay_ms in [500, 1_000] {
+            if !matches!(&answer, Err((GuardFailure::Unavailable(_), "unavailable"))) {
+                break;
+            }
+            tracing::warn!(delay_ms, "judge transport failure; retrying");
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            answer = self.ask_judge(data).await;
+        }
         if let Some(m) = &self.metrics {
             // No config means no call was made: count it, but there is no latency to record.
             let took = (!matches!(answer, Err((_, "unconfigured")))).then(|| start.elapsed());
@@ -147,5 +161,102 @@ impl Guard {
                     .collect()
             });
         parse_reply(&text).map_err(|f| (f, "unparseable"))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, missing_docs)]
+mod tests {
+    use super::*;
+    use agents_core::guard::Verdict;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn guard_for(url: &str, timeout_secs: u64) -> Guard {
+        Guard::new(Some(GuardConfig {
+            url: url.to_owned(),
+            model: "test-model".into(),
+            api_key_file: None,
+            timeout_secs,
+        }))
+        .unwrap()
+    }
+
+    fn tool_template() -> Template {
+        Template::from_yaml("id: t\nversion: 1\ntier: high\npurpose: test\nimage: r/runner:1.0\nruntime: { kind: standard }\negress: [tool-gateway]\ntools: [{ name: read-x, sensitivity: low }]\n")
+            .unwrap()
+    }
+
+    async fn stub(routes: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, routes).await;
+        });
+        (format!("http://{addr}/v1/messages"), handle)
+    }
+
+    #[tokio::test]
+    async fn transport_failures_are_retried_before_failing_closed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let routes = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move || {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let body = if n < 2 {
+                        (
+                            axum::http::StatusCode::BAD_GATEWAY,
+                            axum::Json(serde_json::json!("down")),
+                        )
+                            .into_response()
+                    } else {
+                        axum::Json(serde_json::json!({
+                            "content": [{"type": "text", "text": "{\"verdict\":\"allow\",\"reason\":\"fits\"}"}]
+                        }))
+                            .into_response()
+                    };
+                    body
+                }
+            }),
+        );
+        let (url, handle) = stub(routes).await;
+        let t = tool_template();
+        let reply = guard_for(&url, 5).judge_tool(&t, &serde_json::json!({"task":"t"}), "read-x", &serde_json::json!({}), &[]).await.unwrap();
+        assert_eq!(reply.verdict, Verdict::Allow);
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "two 503s then the allow: three attempts");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_slow_judge_is_not_retried() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let routes = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    axum::Json(serde_json::json!({"content": []}))
+                }
+            }),
+        );
+        let (url, handle) = stub(routes).await;
+        let t = tool_template();
+        let e = guard_for(&url, 1).judge_tool(&t, &serde_json::json!({"task":"t"}), "read-x", &serde_json::json!({}), &[]).await.unwrap_err();
+        assert!(matches!(e, GuardFailure::Unavailable(_)), "{e}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a judge that is merely slow gets one attempt");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn no_guard_configured_denies_every_judgement() {
+        let g = Guard::new(None).unwrap();
+        let t = tool_template();
+        let e = g.judge_tool(&t, &serde_json::json!({"task":"t"}), "read-x", &serde_json::json!({}), &[]).await.unwrap_err();
+        assert!(e.to_string().contains("no guard configured"), "{e}");
     }
 }
