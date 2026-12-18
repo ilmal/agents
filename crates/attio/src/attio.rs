@@ -143,9 +143,8 @@ impl Client {
         Ok(json!({ "meetings": out, "count": out.len(), "window_days": days }))
     }
 
-    /// Transcript segments of a meeting's call recordings, as timestamped
-    /// lines. At most `max_chars` per recording; `truncated` says when a
-    /// transcript did not fit.
+    /// Transcript text of a meeting's call recordings. At most `max_chars`
+    /// per recording; `truncated` says when a transcript did not fit.
     ///
     /// # Errors
     /// Upstream failures; a body that is not the expected shape.
@@ -158,42 +157,54 @@ impl Client {
         let mut out: Vec<Value> = Vec::new();
         for item in items.iter().take(3) {
             let Some(rec_id) = recording_id(item) else { continue };
-            let detail_path = format!("/v2/meetings/{meeting_id}/call_recordings/{rec_id}");
-            let detail = self.get(&detail_path, &[]).await?;
-            let status = detail.get("status").and_then(Value::as_str).unwrap_or("unknown").to_owned();
-            let web_url = detail.get("web_url").and_then(Value::as_str).unwrap_or("").to_owned();
-            let segments = detail.pointer("/transcript/segments").and_then(Value::as_array);
-            let (mut lines, mut chars) = (Vec::new(), 0_usize);
-            let mut truncated = false;
-            if let Some(segments) = segments {
-                for segment in segments {
-                    let speech = segment.get("speech").and_then(Value::as_str).unwrap_or("");
-                    let speaker = speaker_name(segment.get("speaker"));
-                    let secs = segment.get("start_time").and_then(Value::as_f64).unwrap_or(0.0);
-                    let line = format!("[{}] {}: {}", stamp(secs), speaker, speech);
-                    if chars + line.chars().count() > max_chars {
-                        truncated = true;
-                        break;
-                    }
-                    chars += line.chars().count();
-                    lines.push(line);
-                }
-            } else if let Some(raw) = detail.pointer("/transcript/raw_transcript").and_then(Value::as_str) {
-                let clipped = trim::clip_str(raw, max_chars);
-                truncated = raw.chars().count() > max_chars;
-                lines.push(clipped);
-            }
+            let base = format!("/v2/meetings/{meeting_id}/call_recordings/{rec_id}");
+            let detail = self.get(&base, &[]).await?;
+            let status = detail.pointer("/data/status").and_then(Value::as_str).unwrap_or("unknown").to_owned();
+            let web_url = detail.pointer("/data/web_url").and_then(Value::as_str).unwrap_or("").to_owned();
+            let (transcript, truncated) = self.recording_transcript(&base, max_chars).await;
             out.push(json!({
                 "recording_id": rec_id,
                 "status": status,
                 "web_url": web_url,
-                "transcript": lines.join("\n"),
-                "segments_kept": lines.len(),
-                "segments_total": segments.map_or(usize::from(!lines.is_empty()), Vec::len),
+                "transcript": transcript,
                 "truncated": truncated,
             }));
         }
         Ok(json!({ "meeting_id": meeting_id, "recordings": out }))
+    }
+
+    /// Transcript text for one recording. The live API returns a complete
+    /// pre-formatted `raw_transcript` string; if it is absent, word-level
+    /// segments are merged into speaker utterances instead (up to three
+    /// pages). A failing transcript endpoint means an empty transcript, not
+    /// an error — recordings can exist without one.
+    async fn recording_transcript(&self, base: &str, max_chars: usize) -> (String, bool) {
+        let path = format!("{base}/transcript");
+        let Ok(mut page) = self.get(&path, &[]).await else {
+            return (String::new(), false);
+        };
+        if let Some(raw) = page.pointer("/data/raw_transcript").and_then(Value::as_str) {
+            let clipped = trim::clip_str(raw, max_chars);
+            let truncated = raw.chars().count() > clipped.chars().count();
+            return (clipped, truncated);
+        }
+        let mut merged = WordMerger::new(max_chars);
+        loop {
+            if let Some(segs) = page.pointer("/data/transcript").and_then(Value::as_array) {
+                merged.push_all(segs);
+            }
+            if merged.truncated {
+                break;
+            }
+            let Some(cursor) = page.pointer("/pagination/next_cursor").and_then(Value::as_str) else {
+                break;
+            };
+            let Ok(next) = self.get(&path, &[("cursor", cursor)]).await else {
+                break;
+            };
+            page = next;
+        }
+        merged.finish()
     }
 
     /// Notes on one record, plaintext only.
@@ -320,6 +331,82 @@ fn stamp(secs: f64) -> String {
     )
 }
 
+/// Merges word-level transcript segments into `[hh:mm:ss] speaker: words`
+/// lines, breaking on speaker change or a pause over two seconds, within a
+/// char budget. The live segments are one word each, so this is what makes
+/// them readable.
+struct WordMerger {
+    max_chars: usize,
+    chars: usize,
+    lines: Vec<String>,
+    speaker: String,
+    start: f64,
+    words: Vec<String>,
+    prev_end: f64,
+    truncated: bool,
+}
+
+impl WordMerger {
+    fn new(max_chars: usize) -> Self {
+        Self {
+            max_chars,
+            chars: 0,
+            lines: Vec::new(),
+            speaker: String::new(),
+            start: 0.0,
+            words: Vec::new(),
+            prev_end: 0.0,
+            truncated: false,
+        }
+    }
+
+    fn push_all(&mut self, segs: &[Value]) {
+        for seg in segs {
+            if self.truncated {
+                return;
+            }
+            let speech = seg.get("speech").and_then(Value::as_str).unwrap_or("").trim();
+            if speech.is_empty() {
+                continue;
+            }
+            let speaker = speaker_name(seg.get("speaker"));
+            let start = seg.get("start_time").and_then(Value::as_f64).unwrap_or(0.0);
+            let end = seg.get("end_time").and_then(Value::as_f64).unwrap_or(start);
+            let same = speaker == self.speaker && start - self.prev_end <= 2.0;
+            if self.words.is_empty() || !same {
+                if !self.words.is_empty() {
+                    self.flush();
+                }
+                self.start = start;
+                self.speaker = speaker;
+            }
+            self.words.push(speech.to_owned());
+            self.prev_end = end;
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.words.is_empty() {
+            return;
+        }
+        let line = format!("[{}] {}: {}", stamp(self.start), self.speaker, self.words.join(" "));
+        self.words.clear();
+        if self.chars + line.chars().count() > self.max_chars {
+            self.truncated = true;
+            return;
+        }
+        self.chars += line.chars().count();
+        self.lines.push(line);
+    }
+
+    fn finish(&mut self) -> (String, bool) {
+        if !self.truncated {
+            self.flush();
+        }
+        (self.lines.join("\n"), self.truncated)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, missing_docs)]
 mod tests {
@@ -386,7 +473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transcript_is_timestamped_lines_and_reports_truncation() {
+    async fn transcript_prefers_raw_and_reports_truncation() {
         let routes = axum::Router::new()
             .route(
                 "/v2/meetings/m1/call_recordings",
@@ -397,19 +484,92 @@ mod tests {
             .route(
                 "/v2/meetings/m1/call_recordings/rec1",
                 axum::routing::get(|| async {
-                    let segments: Vec<Value> = (0..500)
-                        .map(|i| json!({"speech": format!("point number {i} about the product"), "start_time": f64::from(i) * 2.0, "end_time": f64::from(i) * 2.0 + 1.0, "speaker": {"name": "Nils"}}))
-                        .collect();
-                    axum::Json(json!({"id": {"call_recording_id": "rec1"}, "status": "completed", "web_url": "https://x", "transcript": {"segments": segments, "raw_transcript": "fat"}}))
+                    axum::Json(json!({"data": {"id": {"call_recording_id": "rec1"}, "status": "completed", "web_url": "https://x"}}))
+                }),
+            )
+            .route(
+                "/v2/meetings/m1/call_recordings/rec1/transcript",
+                axum::routing::get(|| async {
+                    let raw = "[00:00:01] Nils: hello there. ".repeat(300);
+                    axum::Json(json!({"data": {"id": {"call_recording_id": "rec1"}, "raw_transcript": raw, "transcript": []}}))
+                }),
+            );
+        let (base, handle) = stub(routes).await;
+        let out = client_for(&base).transcript("m1", 2_000).await.unwrap();
+        let rec = &out.get("recordings").and_then(Value::as_array).unwrap()[0];
+        assert_eq!(rec.get("status"), Some(&json!("completed")));
+        assert_eq!(rec.get("web_url"), Some(&json!("https://x")));
+        let text = rec.get("transcript").and_then(Value::as_str).unwrap();
+        assert!(text.starts_with("[00:00:01] Nils:"));
+        assert_eq!(rec.get("truncated"), Some(&json!(true)));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn word_segments_are_merged_into_speaker_lines() {
+        let routes = axum::Router::new()
+            .route(
+                "/v2/meetings/m1/call_recordings",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"data": [{"id": {"call_recording_id": "rec1", "meeting_id": "m1"}, "status": "completed"}]}))
+                }),
+            )
+            .route(
+                "/v2/meetings/m1/call_recordings/rec1",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"data": {"id": {"call_recording_id": "rec1"}, "status": "completed", "web_url": "https://x"}}))
+                }),
+            )
+            .route(
+                "/v2/meetings/m1/call_recordings/rec1/transcript",
+                axum::routing::get(|| async {
+                    let words = |speaker: &str, from: f64, text: &[&str]| -> Vec<Value> {
+                        text.iter()
+                            .enumerate()
+                            .map(|(i, w)| json!({"speech": w, "start_time": from + f64::from(u32::try_from(i).unwrap_or(0)) * 0.5, "end_time": from + f64::from(u32::try_from(i).unwrap_or(0)) * 0.5 + 0.4, "speaker": {"name": speaker}}))
+                            .collect()
+                    };
+                    let mut segs = words("Nils", 1.0, &["the", "demo", "broke"]);
+                    segs.extend(words("Anna", 30.0, &["I", "saw", "it"]));
+                    segs.extend(words("Anna", 90.0, &["later", "again"]));
+                    axum::Json(json!({"data": {"id": {"call_recording_id": "rec1"}, "transcript": segs}, "pagination": {"next_cursor": Value::Null}}))
                 }),
             );
         let (base, handle) = stub(routes).await;
         let out = client_for(&base).transcript("m1", 2_000).await.unwrap();
         let rec = &out.get("recordings").and_then(Value::as_array).unwrap()[0];
         let text = rec.get("transcript").and_then(Value::as_str).unwrap();
-        assert!(text.contains("[00:00:00] Nils: point number 0"));
-        assert_eq!(rec.get("truncated"), Some(&json!(true)));
-        assert!(!text.contains("raw"));
+        assert!(text.contains("[00:00:01] Nils: the demo broke"));
+        assert!(text.contains("[00:00:30] Anna: I saw it"));
+        assert!(text.contains("[00:01:30] Anna: later again"), "a pause over 2 s starts a new line: {text}");
+        assert_eq!(rec.get("truncated"), Some(&json!(false)));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failing_transcript_endpoint_is_empty_not_fatal() {
+        let routes = axum::Router::new()
+            .route(
+                "/v2/meetings/m1/call_recordings",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"data": [{"id": {"call_recording_id": "rec1", "meeting_id": "m1"}, "status": "processing"}]}))
+                }),
+            )
+            .route(
+                "/v2/meetings/m1/call_recordings/rec1",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"data": {"id": {"call_recording_id": "rec1"}, "status": "processing"}}))
+                }),
+            )
+            .route(
+                "/v2/meetings/m1/call_recordings/rec1/transcript",
+                axum::routing::get(|| async { (axum::http::StatusCode::NOT_FOUND, "not ready") }),
+            );
+        let (base, handle) = stub(routes).await;
+        let out = client_for(&base).transcript("m1", 1_000).await.unwrap();
+        let rec = &out.get("recordings").and_then(Value::as_array).unwrap()[0];
+        assert_eq!(rec.get("status"), Some(&json!("processing")));
+        assert_eq!(rec.get("transcript"), Some(&json!("")));
         handle.abort();
     }
 
