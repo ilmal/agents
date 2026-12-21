@@ -110,9 +110,6 @@ async fn cronjob_age(client: &kube::Client, namespace: &str, name: &str, max_age
     let mut last_failure: Option<i64> = None;
     let mut recent: Vec<Value> = Vec::new();
     for j in &list.items {
-        // CronJob jobs carry the owning CronJob's name in a label.
-        let owner = j.metadata.labels.as_ref().and_then(|l| l.get("job-name").or_else(|| l.get("cronjob-name")));
-        let _ = owner;
         let st = j.status.as_ref();
         let mut succeeded = st.and_then(|s| s.succeeded).unwrap_or(0);
         let failed = st.and_then(|s| s.failed).unwrap_or(0);
