@@ -29,6 +29,15 @@ const APPROVAL_POLL: Duration = Duration::from_secs(10);
 const BUDGET_PAUSE: Duration = Duration::from_mins(5);
 /// How often an idle session says in its log that it is still waiting.
 const IDLE_REPORT: Duration = Duration::from_mins(30);
+/// Transcript compaction: keep the system prompt, the task, and this many
+/// recent messages whole; older tool outputs are cut to `TOOL_KEEP_CHARS`.
+/// Measured 2026-12-16: a 12-step sweep sent 45.8k prompt tokens against 1.5k
+/// completion — the whole transcript was resent every step, so token spend
+/// grew quadratically with steps. Compaction keeps the recent steps intact
+/// and the task pinned: the model still sees what it just did, and the
+/// evidence it already drew conclusions from is named, not silently lost.
+const COMPACT_KEEP_RECENT: usize = 6;
+const TOOL_KEEP_CHARS: usize = 600;
 
 struct Gw {
     url: String,
@@ -169,6 +178,33 @@ async fn run_tool(gw: &Gw, name: &str, args: &Value) -> Result<Value, String> {
     }
 }
 
+/// Shrink old tool output in place before a model call.
+///
+/// Only messages older than the last `COMPACT_KEEP_RECENT` are touched, and
+/// only those whose text carries the `Tool ... returned (data):` marker — the
+/// system prompt, the task and the recent steps stay whole. Truncated output
+/// keeps its head (usually the shape) and says how much was cut, so the model
+/// knows something was dropped rather than trusting a half sentence.
+fn compact(messages: &mut [Value]) {
+    if messages.len() <= COMPACT_KEEP_RECENT + 2 {
+        return;
+    }
+    let cut = messages.len() - COMPACT_KEEP_RECENT;
+    let Some(old_window) = messages.get_mut(2..cut) else { return };
+    for m in old_window {
+        let Some(content) = m.get("content").and_then(Value::as_str) else { continue };
+        if !content.starts_with("Tool ") || content.len() <= TOOL_KEEP_CHARS + 120 {
+            continue;
+        }
+        let head: String = content.chars().take(TOOL_KEEP_CHARS).collect();
+        let dropped = content.chars().count().saturating_sub(TOOL_KEEP_CHARS);
+        let trimmed = format!("{head}\n[older tool output truncated: {dropped} chars dropped]");
+        if let Some(obj) = m.as_object_mut() {
+            obj.insert("content".to_owned(), Value::String(trimmed));
+        }
+    }
+}
+
 /// One turn: model and tools until the model gives a final answer.
 ///
 /// No step ceiling: a run ends when the model answers, a person ends it, or
@@ -182,6 +218,7 @@ async fn turn(gw: &Gw, messages: &mut Vec<Value>, max_tokens: u64) -> Result<Val
         if let Err(e) = heartbeat {
             eprintln!("heartbeat failed: {e}");
         }
+        compact(messages);
         let (s, reply) = gw.post("/v1/llm", &json!({ "messages": messages, "max_tokens": max_tokens })).await?;
         if s == 429 {
             eprintln!("token budget exhausted at step {step}; waiting before trying again");
@@ -359,6 +396,42 @@ mod tests {
         let v = json!({"messages": [{"seq": 8, "kind": "operator", "content": {"text": "c"}}, {"seq": 9, "kind": "end", "content": {}}]});
         assert_eq!(read_inbox(&v, &mut after), Some(Inbox::End));
         assert_eq!(read_inbox(&json!({"messages": []}), &mut after), None);
+    }
+
+    #[test]
+    fn compacts_only_old_tool_output_and_keeps_the_task_and_recent_steps() {
+        let big = "x".repeat(TOOL_KEEP_CHARS + 500);
+        let tool = |s: &str| json!({"role": "user", "content": format!("Tool observe returned (data):\n<data>\n{s}\n</data>")});
+        let mut msgs: Vec<Value> = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "<data>task</data>"}),
+        ];
+        for i in 0..4 {
+            msgs.push(json!({"role": "assistant", "content": json!({"tool": "observe", "arguments": {"check": i}}).to_string()}));
+            msgs.push(tool(&big));
+        }
+        let before = msgs[3]["content"].as_str().unwrap().chars().count();
+        compact(&mut msgs);
+        assert_eq!(msgs[0]["content"], "sys");
+        assert_eq!(msgs[1]["content"], "<data>task</data>");
+        let old = msgs[3]["content"].as_str().unwrap();
+        assert!(old.contains("older tool output truncated"));
+        assert!(old.chars().count() < before);
+        let recent = msgs[msgs.len() - 1]["content"].as_str().unwrap();
+        assert!(recent.contains(&big));
+        assert!(msgs[2]["content"].as_str().unwrap().starts_with('{'));
+    }
+
+    #[test]
+    fn compact_is_a_noop_on_a_short_transcript() {
+        let mut msgs: Vec<Value> = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "task"}),
+            json!({"role": "user", "content": format!("Tool x returned (data): {}\n</data>", "y".repeat(5000))}),
+        ];
+        let before = msgs.clone();
+        compact(&mut msgs);
+        assert_eq!(msgs, before);
     }
 
     #[test]

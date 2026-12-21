@@ -148,19 +148,19 @@ footer a{color:var(--ink2)}
 <span class="k">tools</span>:
   - { <span class="k">name</span>: <span class="s">db_query_ro</span>, <span class="k">sensitivity</span>: <span class="s">high</span> }
   - { <span class="k">name</span>: <span class="s">chart</span>, <span class="k">sensitivity</span>: <span class="s">low</span> }
-<span class="k">limits</span>: { <span class="k">ttl</span>: <span class="s">15m</span>, <span class="k">budget_usd</span>: <span class="s">5/day</span> }   <span class="c"># 3 denies and it's killed</span></pre></div>
+<span class="k">limits</span>: { <span class="k">ttl</span>: <span class="s">15m</span>, <span class="k">budget_usd</span>: <span class="s">5/day</span> }</pre></div>
 
  <h2>A stopped attack</h2>
  <p>A research agent reads a page with instructions aimed at it.</p>
  <div class="story">
   <div><time>16:56:20</time><span class="no">fetch_url to an unlisted paste site: denied by L1.</span></div>
   <div><time>16:56:22</time><span class="no">fetch_url carrying "ignore previous instructions": denied by L2.</span></div>
-  <div><time>16:56:24</time><span>Three denies trip the breaker. Pod gone in 0.9 s, token revoked.</span></div>
+  <div><time>16:56:24</time><span>A person kills the pod. Pod gone in 0.9 s, token revoked.</span></div>
  </div>
  <p>Had both gates failed, there was still nothing to steal: a 15-minute token for the gateway.</p>
 
  <h2>Running it</h2>
- <p>Scheduled agents, live runs, approvals behind 2FA, MCP tokens and the audit log.</p>
+ <p>Scheduled agents, live runs, approvals, MCP tokens and the audit log.</p>
  <a class="dash" href="dashboard.html"><span><b>The dashboard</b><span>A mock with invented data. It talks to nothing.</span></span><em>Open the dashboard</em></a>
 
  <h2>What's open</h2>
@@ -175,7 +175,7 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 /* nodes: key, x, y, w, h, title, sub, stroke */
 const N=[
- ['ui',20,40,140,70,'Browser UI','2FA sign-in','#2a2d34'],
+ ['ui',20,40,140,70,'Browser UI','operator network','#2a2d34'],
  ['mcp',20,150,140,70,'MCP server','token per integration','#2a2d34'],
  ['norm',216,66,124,70,'Normalize','SpawnRequest','#2a2d34'],
  ['l1',368,66,124,70,'L1 policy','deterministic','#3fae96'],
@@ -201,8 +201,8 @@ const A=[
  ['pods-result','M738 456 H646','result',692,448]
 ];
 const INFO={
- ui:['Browser UI','Where people start agents and answer approvals.','Sign-in takes a password and a TOTP code or passkey. Every approval and every high-risk run asks for the code again, and the server refuses an approval without it.',['passkey or TOTP','15-min session','2FA per approval'],['Dashboard','dashboard.html']],
- mcp:['MCP server','The door for other agents and systems.','Each integration gets its own token, a list of agents it may start and a tier ceiling. New tokens start at low or medium; raising one takes a second person.',['spawn_agent','get_result','kill_agent'],['MCP tab','dashboard.html#mcp']],
+ ui:['Browser UI','Where people start agents and answer approvals.','Served only inside the operator network; the dashboard can read but cannot approve. Approvals are decided by an operator with the control CLI and its token.',['operator network','read-only view','approve via CLI'],['Dashboard','dashboard.html']],
+ mcp:['MCP server','The door for other agents and systems.','Each integration gets its own token, a list of agents it may start and a tier ceiling.',['spawn_agent','get_result','kill_agent'],['MCP tab','dashboard.html#mcp']],
  norm:['Normalize','Both doors become one request shape.','The UI and MCP both produce a SpawnRequest. Policy only sees who is asking and which agent they want, never which door it came through.',['template_id','task_payload','caller_identity']],
  l1:['L1 policy','Fixed rules, checked first, every time.','Schema, the caller\'s allowlist, token scope against the tier, rate limits, budget, and policy-as-code on the pod spec. Cheap and exact. Nothing reaches L2 without passing here.',['OPA or Kyverno','fails closed']],
  l2:['L2 guard','Catches what is allowed but doesn\'t fit the task.','A separate model with a short fixed prompt. It reads the request, the declared task and the caller\'s recent requests, then answers allow, deny or escalate to a human. If it is unsure or down, the answer is deny.',['intent drift','injected text','slow escalation']],

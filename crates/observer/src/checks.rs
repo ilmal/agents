@@ -52,6 +52,17 @@ pub enum CheckConfig {
         /// Age beyond which a directory is stale.
         max_age_hours: u64,
     },
+    /// The health of a `CronJob`: when its newest successful run completed, and
+    /// whether the most recent runs failed. This is the real backup signal —
+    /// the dumps live on another host, but the job that ships them runs here.
+    CronJobAge {
+        /// Namespace of the `CronJob`.
+        namespace: String,
+        /// `CronJob` name.
+        name: String,
+        /// Age beyond which the last success is stale.
+        max_age_hours: u64,
+    },
     /// A read-only SQL query against a configured database, returning at most
     /// `limit` rows. The query is fixed by the operator.
     Sql {
@@ -84,8 +95,72 @@ pub async fn run(cfg: &CheckConfig, client: &kube::Client, http: &reqwest::Clien
         CheckConfig::BackupFreshness { paths, max_age_hours } => backup_freshness(paths, *max_age_hours),
         CheckConfig::HostOrphans { file, older_than_hours } => host_orphans(file, *older_than_hours),
         CheckConfig::HttpProbe { url, expect, timeout_secs } => http_probe(http, url, *expect, *timeout_secs).await,
+        CheckConfig::CronJobAge { namespace, name, max_age_hours } => cronjob_age(client, namespace, name, *max_age_hours).await,
         CheckConfig::Sql { url_file, query } => sql(url_file, query).await,
     }
+}
+
+/// A `CronJob`'s recent runs: newest successful completion, newest failure.
+async fn cronjob_age(client: &kube::Client, namespace: &str, name: &str, max_age_hours: u64) -> CheckResult {
+    use k8s_openapi::api::batch::v1::Job;
+    let api: kube::Api<Job> = kube::Api::namespaced(client.clone(), namespace);
+    let list = api.list(&kube::api::ListParams::default()).await.map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now();
+    let mut last_success: Option<(i64, String)> = None;
+    let mut last_failure: Option<i64> = None;
+    let mut recent: Vec<Value> = Vec::new();
+    for j in &list.items {
+        // CronJob jobs carry the owning CronJob's name in a label.
+        let owner = j.metadata.labels.as_ref().and_then(|l| l.get("job-name").or_else(|| l.get("cronjob-name")));
+        let _ = owner;
+        let st = j.status.as_ref();
+        let mut succeeded = st.and_then(|s| s.succeeded).unwrap_or(0);
+        let failed = st.and_then(|s| s.failed).unwrap_or(0);
+        if failed > 0 && succeeded == 0 {
+            succeeded = 0;
+        }
+        let complete_at = st.and_then(|s| s.completion_time.as_ref()).map(|t| t.0.timestamp());
+        let is_ours = j.metadata.name.as_deref().is_some_and(|n| n.starts_with(name));
+        if !is_ours {
+            continue;
+        }
+        if succeeded > 0 {
+            if let Some(ts) = complete_at
+                && last_success.as_ref().is_none_or(|(prev, _)| ts > *prev)
+            {
+                last_success = Some((ts, j.metadata.name.clone().unwrap_or_default()));
+            }
+        } else if failed > 0 {
+            let when = st.and_then(|s| s.start_time.as_ref()).map(|t| t.0.timestamp());
+            if let Some(w) = when {
+                last_failure = Some(last_failure.map_or(w, |p| p.max(w)));
+            }
+        }
+        recent.push(json!({ "job": j.metadata.name, "succeeded": st.and_then(|s| s.succeeded).unwrap_or(0), "failed": failed }));
+    }
+    recent.sort_by(|a, b| b["job"].as_str().unwrap_or("").cmp(a["job"].as_str().unwrap_or("")));
+    recent.truncate(5);
+    let now_ts = now.duration_since(std::time::UNIX_EPOCH).map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    // Hours to one decimal, computed in integer tenths to avoid float casts.
+    let age_hours = |ts: i64| -> Option<Value> {
+        let secs = u64::try_from(now_ts.saturating_sub(ts).max(0)).unwrap_or(u64::MAX);
+        let hours = (Duration::from_secs(secs).as_secs_f64() / 3600.0 * 10.0).round() / 10.0;
+        serde_json::Number::from_f64(hours).map(Value::Number)
+    };
+    let last_success_age_hours = last_success.as_ref().and_then(|(ts, _)| age_hours(*ts));
+    let max_age_secs = max_age_hours.saturating_mul(3600);
+    let stale = last_success.as_ref().is_none_or(|(ts, _)| {
+        u64::try_from(now_ts.saturating_sub(*ts).max(0)).unwrap_or(u64::MAX) > max_age_secs
+    });
+    Ok(json!({
+        "cronjob": format!("{namespace}/{name}"),
+        "last_success": last_success.as_ref().map(|(_, n)| n.clone()),
+        "last_success_age_hours": last_success_age_hours,
+        "last_failure_age_hours": last_failure.and_then(age_hours),
+        "stale": stale,
+        "max_age_hours": max_age_hours,
+        "recent_jobs": recent,
+    }))
 }
 
 async fn cluster_health(client: &kube::Client) -> CheckResult {
