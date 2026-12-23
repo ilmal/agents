@@ -256,7 +256,7 @@ const bad=(k,what)=>`<div class="empty bad">Could not load ${what}: ${esc(ERR[k]
 const P=t=>`<p style="margin:0;font-size:13px;color:var(--ink2)">${t}</p>`;
 
 /* ---------- state ---------- */
-let TPL=null,RUNS=null,APPROVALS=null,AUDIT=null,AUDITM=null,CHAIN=null,CHART=null,FLEETD=new Map(),FLEETF=new Set(),ENDW=new Map(),ENDF=new Set(),FOPEN=null,FSTEPS=new Map();
+let TPL=null,RUNS=null,APPROVALS=null,AUDIT=null,AUDITM=null,CHAIN=null,CHART=null,FLEETD=new Map(),FLEETF=new Set(),ENDW=new Map(),ENDF=new Set(),FOPEN=null,FSTEPS=new Map(),REJARCH=false;
 let ERR={},LOADED=false,LOADING=false,UPDATED=null,FLASH=null,LASTVIEW='';
 let sel=null,sort={},runF='all',agF='all',agQ='',runQ='',auQ='',VIS=[];
 let TS=null,DRAFT='',SENDING=false,POLLING=false;
@@ -659,18 +659,33 @@ function transcript(t){
 function rejections(){
  const intro=`<h1>Rejections &amp; crashes</h1><p class="sub">Runs the system stopped, and requests it refused. These are the places to check whether a gate overreacted or an agent was being steered somewhere it should not go.</p>`;
  if(!RUNS)return intro+bad('runs','runs');
+ // "Handled" = older than the newest successful run-reviewer pass: the nightly
+ // reviewer has been over everything up to that point. Everything after it is
+ // still pending that review. With no successful review yet, nothing is handled.
+ const review = RUNS.find(r=>r.agent==='run-reviewer'&&r.status==='done');
+ const cut = review ? Date.parse(review.finished||review.created)||0 : 0;
+ const cutTxt = cut ? esc(ageOf(new Date(cut).toISOString()))+' ago' : 'never';
  const ended=RUNS.filter(r=>['failed','killed','denied'].includes(r.status));
- const denied=(AUDIT||[]).filter(e=>e.event==='spawn.deny'||e.event==='tool.deny').slice(-40).reverse();
+ const denied=(AUDIT||[]).filter(e=>e.event==='spawn.deny'||e.event==='tool.deny').slice(-60).reverse();
  const parked=APPROVALS||[];
- const rowEnded=ended.length?ended.slice(0,25).map(r=>{const w=ENDW.get(r.id);const why=w?w.why:'';return `<div class="li click" data-sel="${esc(r.id)}"><span class="dot no"></span><b class="m" style="color:var(--hi)">${esc(r.agent)}</b>${pill('s-'+r.status,r.status)}<span class="m dim">${esc(r.id)}</span><span class="r dim">${esc(ageOf(r.created))} ago</span>${why?`<p>${esc(shortJ(why,200))}</p>`:(w?'':'<p class="dim">reading why…</p>')}</div>`}).join(''):'<div class="li dim">No failed, killed or denied runs. The fleet is running clean.</div>';
- const rowDenied=denied.length?denied.map(e=>{const d=e.detail||{};const who=d.caller||(e.agent||'');const what=e.event==='tool.deny'?(d.tool||'tool call'):('spawn '+(d.template||d.failed&&d.failed.join(',')||''));const why=reasonOf(d)||shortJ(d,160);return `<div class="li"><span class="dot es"></span><b class="m" style="color:var(--hi)">${esc(String(what))}</b><span class="m dim">${esc(String(who))}</span><span class="r dim">${esc(ageOf(e.at))} ago</span><p>${esc(shortJ(why,200))}</p></div>`}).join(''):'<div class="li dim">Nothing was refused in the recent audit window.</div>';
+ const isHandled=ts=>{const t=Date.parse(ts);return !!cut&&!!t&&t<cut};
+ const pendEnded=ended.filter(r=>!isHandled(r.created));
+ const archEnded=ended.filter(r=>isHandled(r.created));
+ const pendDenied=denied.filter(e=>!isHandled(e.at));
+ const archDenied=denied.filter(e=>isHandled(e.at));
+ const pendN=pendEnded.length+pendDenied.length, archN=archEnded.length+archDenied.length;
+ const rowEnded=rs=>rs.length?rs.slice(0,25).map(r=>{const w=ENDW.get(r.id);const why=w?w.why:'';return `<div class="li click" data-sel="${esc(r.id)}"><span class="dot no"></span><b class="m" style="color:var(--hi)">${esc(r.agent)}</b>${pill('s-'+r.status,r.status)}<span class="m dim">${esc(r.id)}</span><span class="r dim">${esc(ageOf(r.created))} ago</span>${why?`<p>${esc(shortJ(why,200))}</p>`:(w?'':'<p class="dim">reading why…</p>')}</div>`}).join(''):'<div class="li dim">None.</div>';
+ const rowDenied=ds=>ds.length?ds.map(e=>{const d=e.detail||{};const who=d.caller||(e.agent||'');const what=e.event==='tool.deny'?(d.tool||'tool call'):('spawn '+(d.template||d.failed&&d.failed.join(',')||''));const why=reasonOf(d)||shortJ(d,160);return `<div class="li"><span class="dot es"></span><b class="m" style="color:var(--hi)">${esc(String(what))}</b><span class="m dim">${esc(String(who))}</span><span class="r dim">${esc(ageOf(e.at))} ago</span><p>${esc(shortJ(why,200))}</p></div>`}).join(''):'<div class="li dim">None in the loaded audit window.</div>';
  const rowParked=parked.length?parked.map(a=>`<div class="li"><span class="dot es"></span><b class="m" style="color:var(--hi)">${esc(a.tool)}</b><span class="m dim">${esc(a.kind)} · ${a.run?esc(a.run):'no agent'}</span><span class="r dim">waiting ${esc(ageOf(a.created))}</span><p>${esc(a.why)}</p></div>`).join(''):'<div class="li dim">No approvals waiting. Scheduled agents run without asking; only a person-driven critical action would appear here.</div>';
+ const archBlock = (REJARCH||archN) ?
+  `<div class="pn" style="margin-top:14px"><div class="ph"><span class="dot off"></span><b>Handled — reviewed by run-reviewer</b><span class="r m dim">${archN} through ${cutTxt}</span><button class="b sm" data-rejarch="1" style="margin-left:auto">${REJARCH?'Hide':'Show'}</button></div>${REJARCH?`<div class="pb">${rowEnded(archEnded)}${archDenied.length?'<p class="dim" style="margin:6px 0 0">Refused requests:</p>'+rowDenied(archDenied):''}</div>`:''}</div>` : '';
  return intro+
- `<div class="pn"><div class="ph"><span class="dot no"></span><b>Stopped runs</b><span class="r m dim">${ended.length}</span></div><div class="pb">${rowEnded}</div></div>
-  <div class="pn" style="margin-top:14px"><div class="ph"><span class="dot es"></span><b>Refused requests</b><span class="r m dim">${denied.length} in the loaded window</span></div><div class="pb">${rowDenied}</div></div>
+ `<div class="pn"><div class="ph"><span class="dot no"></span><b>Stopped runs — pending review</b><span class="r m dim">${pendEnded.length}</span></div><div class="pb">${rowEnded(pendEnded)}</div></div>
+  <div class="pn" style="margin-top:14px"><div class="ph"><span class="dot es"></span><b>Refused requests — pending review</b><span class="r m dim">${pendDenied.length} since the last review (${cutTxt})</span></div><div class="pb">${rowDenied(pendDenied)}</div></div>
+  ${archBlock}
   <div class="pn" style="margin-top:14px"><div class="ph"><span class="dot es"></span><b>Waiting on a person</b><span class="r m dim">${parked.length}</span></div><div class="pb">${rowParked}</div>
   <div class="note">${ALERT}<span>The dashboard cannot decide an approval; an operator does it with <code>agentsctl approve ID</code> or <code>agentsctl deny ID</code>.</span></div></div>`+
- `<p class="dim" style="font-size:12px;margin-top:12px">Refused requests come from the loaded audit window; the Audit tab has the full chain. A failed run carries its own error message where it has one.</p>`;
+ `<p class="dim" style="font-size:12px;margin-top:12px">A rejection moves to Handled once the nightly run-reviewer pass that covers it has finished; the Show toggle lists them. Refused requests come from the loaded audit window; the Audit tab has the full chain.</p>`;
 }
 
 function callers(){
@@ -854,6 +869,8 @@ document.addEventListener('click',e=>{
  if(rf){runF=rf.dataset.runf;render();return}
  const af=t.closest('[data-agf]');
  if(af){agF=af.dataset.agf;render();return}
+ const rj=t.closest('[data-rejarch]');
+ if(rj){REJARCH=!REJARCH;render();return}
  const fx=t.closest('[data-fexp]');
  if(fx){const id=fx.dataset.fexp;FOPEN=FOPEN===id?null:id;if(FOPEN){const last=RUNS&&RUNS.find(r=>r.agent===FOPEN);if(last)fleetSteps(last)}render();return}
  const rn=t.closest('[data-run]');
