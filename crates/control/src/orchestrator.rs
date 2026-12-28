@@ -29,7 +29,7 @@ const GUARD_WINDOW_SECS: i64 = 3600;
 pub struct Orchestrator {
     /// Database.
     pub store: Store,
-    /// Template registry, hot-reloaded from the mounted ConfigMap.
+    /// Template registry, hot-reloaded from the mounted `ConfigMap`.
     pub templates: std::sync::Arc<arc_swap::ArcSwap<BTreeMap<TemplateId, Template>>>,
     /// Rendering settings.
     pub render: RenderConfig,

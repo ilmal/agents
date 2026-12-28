@@ -197,3 +197,38 @@ pub fn load_templates(dir: &Path) -> Result<BTreeMap<TemplateId, Template>, Conf
     }
     Ok(out)
 }
+
+/// How often the running processes re-read the templates directory. The
+/// `ConfigMap` re-renders templates on disk; a changed template must reach new
+/// spawns without a control/gateway restart. Measured 2026-12-21..28: the
+/// scheduled backup-verify kept calling a removed check name because the
+/// re-render never reached the in-memory copy.
+pub const TEMPLATES_RELOAD_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Spawn the periodic templates re-read for a shared registry. Both control
+/// and gateway hold their registry in an `Arc<ArcSwap>`; this keeps whichever
+/// registry is passed in current with the mounted `ConfigMap`. A version bump
+/// still refuses running agents at the gateway, by design.
+pub fn spawn_template_reload(
+    templates: std::sync::Arc<arc_swap::ArcSwap<BTreeMap<TemplateId, Template>>>,
+    dir: PathBuf,
+) {
+    tokio::spawn(async move {
+        let fingerprint = |m: &BTreeMap<TemplateId, Template>| serde_json::to_string(m).unwrap_or_default();
+        let mut current = fingerprint(&templates.load());
+        loop {
+            tokio::time::sleep(TEMPLATES_RELOAD_EVERY).await;
+            match load_templates(&dir) {
+                Ok(new) => {
+                    let fp = fingerprint(&new);
+                    if fp != current {
+                        templates.store(std::sync::Arc::new(new));
+                        current = fp;
+                        tracing::info!("templates reloaded from disk");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "templates reload failed; keeping the current set"),
+            }
+        }
+    });
+}

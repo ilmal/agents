@@ -206,7 +206,7 @@ mod tests {
             axum::routing::post(move || {
                 let n = counter.fetch_add(1, Ordering::SeqCst);
                 async move {
-                    let body = if n < 2 {
+                    if n < 2 {
                         (
                             axum::http::StatusCode::BAD_GATEWAY,
                             axum::Json(serde_json::json!("down")),
@@ -217,8 +217,7 @@ mod tests {
                             "content": [{"type": "text", "text": "{\"verdict\":\"allow\",\"reason\":\"fits\"}"}]
                         }))
                             .into_response()
-                    };
-                    body
+                    }
                 }
             }),
         );

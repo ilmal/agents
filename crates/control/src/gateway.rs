@@ -367,7 +367,7 @@ async fn review(client: &kube::Client, token: &str, audience: &str, namespace: &
 pub struct Gateway {
     /// Database (app role).
     pub store: Store,
-    /// Template registry, hot-reloaded from the mounted ConfigMap.
+    /// Template registry, hot-reloaded from the mounted `ConfigMap`.
     pub templates: std::sync::Arc<arc_swap::ArcSwap<BTreeMap<TemplateId, Template>>>,
     /// Judge.
     pub guard: Guard,

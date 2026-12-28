@@ -24,8 +24,6 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-const TEMPLATES_RELOAD_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
-
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let path: PathBuf = std::env::args_os().nth(1).map_or_else(|| "/config/gateway.yaml".into(), PathBuf::from);
     let cfg = GatewayConfig::load(&path)?;
@@ -66,6 +64,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(%bind, "listening");
+    agents_control::config::spawn_template_reload(g.templates.clone(), g.cfg.templates_dir.clone());
     axum::serve(listener, router(g))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
