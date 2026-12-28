@@ -164,7 +164,7 @@ async fn world(with_guard: bool) -> Option<World> {
     };
     let orch = Arc::new(Orchestrator {
         store,
-        templates,
+        templates: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(templates)),
         render,
         spawner: Spawner::DryRun,
         guard: Guard::new(guard_cfg).unwrap(),

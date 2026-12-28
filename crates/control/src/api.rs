@@ -119,9 +119,8 @@ async fn metrics(State(s): State<AppState>, Caller(c): Caller) -> Response {
 }
 
 async fn templates(State(s): State<AppState>, Caller(c): Caller) -> Response {
-    let visible: Vec<_> = s
-        .orch
-        .templates
+    let reg = s.orch.templates.load();
+    let visible: Vec<_> = reg
         .values()
         .filter(|t| match &c.policy.templates {
             agents_core::policy::TemplateAllow::Any => c.kind != CallerKind::Mcp,

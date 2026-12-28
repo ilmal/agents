@@ -116,7 +116,7 @@ async fn world_with(budget: i64, interactive: bool) -> Option<World> {
     let guard = GuardConfig { url: judge_url, model: "judge".into(), api_key_file: None, timeout_secs: 5 };
     let yaml = if interactive { format!("{TEMPLATE}interactive: true\n") } else { TEMPLATE.to_owned() };
     let template = Template::from_yaml(&yaml).unwrap();
-    let templates: BTreeMap<_, _> = [(template.id.clone(), template)].into();
+    let templates = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee([(template.id.clone(), template)].into()));
 
     let t = |s: &str| EgressTarget::new(s).unwrap();
     let render = RenderConfig {
@@ -220,7 +220,7 @@ async fn world_with(budget: i64, interactive: bool) -> Option<World> {
     let agent = AgentId::new(agent_id.clone()).unwrap();
     let verifier =
         Verifier::Fixed([("agent-token".to_owned(), object_name(&agent)), ("stranger".to_owned(), "not-an-agent".to_owned())].into());
-    let gw = Arc::new(Gateway::new(Store::connect(&db_url).await.unwrap(), templates, verifier, cfg).unwrap());
+    let gw = Arc::new(Gateway::new(Store::connect(&db_url).await.unwrap(), templates.clone(), verifier, cfg).unwrap());
     let app = router(gw.clone());
     Some(World { orch, gw, app, op, agent: agent_id, fakes, db_url })
 }

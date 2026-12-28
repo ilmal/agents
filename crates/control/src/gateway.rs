@@ -367,8 +367,8 @@ async fn review(client: &kube::Client, token: &str, audience: &str, namespace: &
 pub struct Gateway {
     /// Database (app role).
     pub store: Store,
-    /// Templates, as the control plane loads them.
-    pub templates: BTreeMap<TemplateId, Template>,
+    /// Template registry, hot-reloaded from the mounted ConfigMap.
+    pub templates: std::sync::Arc<arc_swap::ArcSwap<BTreeMap<TemplateId, Template>>>,
     /// Judge.
     pub guard: Guard,
     /// Token checker.
@@ -387,7 +387,7 @@ pub struct Gateway {
 
 impl Gateway {
     /// Build from config; reads key files.
-    pub fn new(store: Store, templates: BTreeMap<TemplateId, Template>, verifier: Verifier, cfg: GatewayConfig) -> std::io::Result<Self> {
+    pub fn new(store: Store, templates: std::sync::Arc<arc_swap::ArcSwap<BTreeMap<TemplateId, Template>>>, verifier: Verifier, cfg: GatewayConfig) -> std::io::Result<Self> {
         let read = |p: &Path| std::fs::read_to_string(p).map(|s| s.trim().to_owned());
         let llm_key = cfg.llm.as_ref().and_then(|l| l.api_key_file.as_deref()).map(read).transpose()?;
         let mut tool_keys = BTreeMap::new();
@@ -476,9 +476,10 @@ impl FromRequestParts<Arc<Gateway>> for AgentCtx {
         if row.status != "running" {
             return Err(refuse("not-running", StatusCode::FORBIDDEN, "agent is not running"));
         }
+        let reg = g.templates.load();
         let template = TemplateId::new(row.template_id.clone())
             .ok()
-            .and_then(|t| g.templates.get(&t))
+            .and_then(|t| reg.get(&t))
             .filter(|t| i64::from(t.version) == i64::from(row.template_version))
             .cloned()
             .ok_or_else(|| refuse("template-changed", StatusCode::FORBIDDEN, "template changed since spawn"))?;

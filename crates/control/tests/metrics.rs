@@ -351,7 +351,7 @@ async fn world(judge_kind: Judge, timeout_secs: u64) -> Option<World> {
     let guard = Guard::new(guard_cfg).unwrap().with_metrics(store.metrics().clone());
     let orch = Arc::new(Orchestrator {
         store,
-        templates,
+        templates: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(templates)),
         render,
         spawner: Spawner::DryRun,
         guard,

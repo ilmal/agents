@@ -29,8 +29,8 @@ const GUARD_WINDOW_SECS: i64 = 3600;
 pub struct Orchestrator {
     /// Database.
     pub store: Store,
-    /// Template registry, fixed at startup.
-    pub templates: BTreeMap<TemplateId, Template>,
+    /// Template registry, hot-reloaded from the mounted ConfigMap.
+    pub templates: std::sync::Arc<arc_swap::ArcSwap<BTreeMap<TemplateId, Template>>>,
     /// Rendering settings.
     pub render: RenderConfig,
     /// Cluster or dry run.
@@ -106,7 +106,8 @@ impl Orchestrator {
         let caller_id = caller.id.as_str();
         let req_json = serde_json::to_value(&req).unwrap_or_default();
 
-        let template = self.templates.get(&req.template_id);
+        let reg = self.templates.load();
+        let template = reg.get(&req.template_id);
         let usage = self.store.usage(caller_id).await?;
         let attempt = self.store.record_attempt(caller_id, &req_json).await?;
 
@@ -266,7 +267,8 @@ impl Orchestrator {
         }
         let row = self.store.agent(&decided.agent_id).await?.ok_or(OrchestratorError::NotFound)?;
         let tid = TemplateId::new(row.template_id.clone()).map_err(|_| OrchestratorError::NotFound)?;
-        let template = self.templates.get(&tid).ok_or(OrchestratorError::NotFound)?;
+        let reg = self.templates.load();
+        let template = reg.get(&tid).ok_or(OrchestratorError::NotFound)?;
         if i64::from(template.version) != i64::from(row.template_version) {
             // The template changed while parked: the approval was for a grant that no longer exists.
             self.store.transition(&row.id, &[Status::Parked], Status::Failed).await?;
@@ -293,7 +295,7 @@ impl Orchestrator {
         let row = self.store.agent(agent_id).await.ok().flatten();
         let template = row
             .and_then(|r| TemplateId::new(r.template_id).ok())
-            .and_then(|t| self.templates.get_key_value(&t).map(|(k, _)| k.as_str().to_owned()))
+            .and_then(|t| self.templates.load().get_key_value(&t).map(|(k, _)| k.as_str().to_owned()))
             .unwrap_or_else(|| "unknown".to_owned());
         self.store.metrics().spawn_decision(d, Layer::Approval, why, &template, tier);
     }
@@ -331,7 +333,11 @@ impl Orchestrator {
     /// Whether this agent's template is interactive.
     #[must_use]
     pub fn interactive(&self, row: &crate::store::AgentRow) -> bool {
-        TemplateId::new(row.template_id.clone()).ok().and_then(|t| self.templates.get(&t)).is_some_and(|t| t.interactive)
+                let reg = self.templates.load();
+        TemplateId::new(row.template_id.clone())
+            .ok()
+            .and_then(|t| reg.get(&t))
+            .is_some_and(|t| t.interactive)
     }
 
     /// Checks shared by follow-up messages and end requests. MCP callers are

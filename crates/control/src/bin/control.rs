@@ -14,6 +14,7 @@ use agents_control::store::Store;
 use agents_core::policy::ClusterCaps;
 
 /// How often the whole audit chain is re-verified (and its result exported).
+const TEMPLATES_RELOAD_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 const AUDIT_VERIFY_EVERY: std::time::Duration = std::time::Duration::from_mins(30);
 
 #[tokio::main]
@@ -53,7 +54,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .map_or_else(|| "/config/control.yaml".into(), PathBuf::from);
     let cfg = Config::load(&path)?;
-    let templates = load_templates(&cfg.templates_dir)?;
+    let templates = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(load_templates(&cfg.templates_dir)?));
     let db_url = std::fs::read_to_string(&cfg.database_url_file)?.trim().to_owned();
     let store = Store::connect(&db_url).await?;
 
@@ -67,7 +68,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("no guard configured: every spawn will be denied at L2 (fail closed)");
     }
     tracing::info!(
-        templates = templates.len(),
+        templates = templates.load().len(),
         callers = cfg.callers.len(),
         runtime_classes = ?cluster.runtime_classes,
         spawner = ?cfg.spawner,
@@ -82,6 +83,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind = cfg.bind.clone();
     orch.store.metrics().set_process_info("control");
     tokio::spawn(verify_audit_loop(orch.store.clone(), AUDIT_VERIFY_EVERY));
+    // Templates hot-reload: the ConfigMap re-renders templates on disk, and a
+    // changed template must reach new spawns without a control restart. Measured
+    // 2026-12-21..28: the scheduled backup-verify kept calling a removed check
+    // because the re-render never reached the in-memory copy. A version bump
+    // still refuses running agents at the gateway, by design.
+    let reload_dir = cfg.templates_dir.clone();
+    let reload_orch = orch.clone();
+    tokio::spawn(async move {
+        let fingerprint = |m: &std::collections::BTreeMap<_, _>| serde_json::to_string(m).unwrap_or_default();
+        let mut current = fingerprint(&reload_orch.templates.load());
+        loop {
+            tokio::time::sleep(TEMPLATES_RELOAD_EVERY).await;
+            match agents_control::config::load_templates(&reload_dir) {
+                Ok(new) => {
+                    let fp = fingerprint(&new);
+                    if fp != current {
+                        reload_orch.templates.store(std::sync::Arc::new(new));
+                        current = fp;
+                        tracing::info!("templates reloaded from disk");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "templates reload failed; keeping the current set"),
+            }
+        }
+    });
     // Scheduled agents: parse the cron expressions now (a bad one fails at
     // startup), then tick every minute and spawn whatever is due, as the
     // configured schedule caller.

@@ -15,6 +15,7 @@ name = "agents-gateway"
 path = "src/bin/gateway.rs"
 
 [dependencies]
+arc-swap = "1"
 agents-core = { path = "../core" }
 axum = "0.8.9"
 hex = "0.4.3"
