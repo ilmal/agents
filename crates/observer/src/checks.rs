@@ -92,13 +92,19 @@ fn parse_quantity(q: &str) -> f64 {
     let (num, suffix) = q.split_at(q.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(q.len()));
     let v: f64 = num.parse().unwrap_or(0.0);
     match suffix {
+        // Metrics API reports CPU as nanocores ("1234567890n"); the sub-milli
+        // suffixes are what make CPU numbers real instead of 1e10 garbage.
+        "n" => v * 1e-9,
+        "u" => v * 1e-6,
         "m" => v / 1000.0,
         "Ki" => v * 1024.0,
         "Mi" => v * 1024.0 * 1024.0,
         "Gi" => v * 1024.0 * 1024.0 * 1024.0,
+        "Ti" => v * 1024.0 * 1024.0 * 1024.0 * 1024.0,
         "k" => v * 1000.0,
         "M" => v * 1e6,
         "G" => v * 1e9,
+        "T" => v * 1e12,
         _ => v,
     }
 }
@@ -466,4 +472,22 @@ async fn sql(url_file: &str, query: &str) -> CheckResult {
         out.push(Value::Object(obj));
     }
     Ok(json!({ "rows": out }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_quantity;
+
+    #[test]
+    fn parses_the_suffixes_kubernetes_actually_emits() {
+        // Metrics API CPU is nanocores; 11_259_750_390n must be ~11.26 cores,
+        // not 1.1e10 (measured 2026-12-28: the missing 'n' made every CPU
+        // number physically impossible and the agent refused to quote them).
+        assert!((parse_quantity("11259750390n") - 11.259_750_39).abs() < 1e-6);
+        assert!((parse_quantity("2500u") - 0.0025).abs() < 1e-9);
+        assert!((parse_quantity("1500m") - 1.5).abs() < 1e-9);
+        assert!((parse_quantity("1647Mi") - 1647.0 * 1024.0 * 1024.0).abs() < 1.0);
+        assert!((parse_quantity("234Gi") - 234.0 * 1024.0 * 1024.0 * 1024.0).abs() < 1.0);
+        assert!((parse_quantity("48") - 48.0).abs() < 1e-9);
+    }
 }
