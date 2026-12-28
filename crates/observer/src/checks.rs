@@ -63,6 +63,14 @@ pub enum CheckConfig {
         /// Age beyond which the last success is stale.
         max_age_hours: u64,
     },
+    /// Live resource usage from the Metrics API: per-node CPU and memory
+    /// against their allocatable limits, and the top pods by memory and CPU.
+    /// This is what turns "no pressure" into actual numbers a report can quote.
+    ResourceUsage {
+        /// How many pods to include in each top list.
+        #[serde(default = "default_top_pods")]
+        top: u32,
+    },
     /// A read-only SQL query against a configured database, returning at most
     /// `limit` rows. The query is fixed by the operator.
     Sql {
@@ -71,6 +79,109 @@ pub enum CheckConfig {
         /// The query to run.
         query: String,
     },
+}
+
+fn default_top_pods() -> u32 {
+    8
+}
+
+/// A Kubernetes resource quantity ("13461m", "56436Mi", "60511300Ki") as bytes
+/// or millicores. Handles the suffixes this cluster actually produces.
+fn parse_quantity(q: &str) -> f64 {
+    let q = q.trim();
+    let (num, suffix) = q.split_at(q.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(q.len()));
+    let v: f64 = num.parse().unwrap_or(0.0);
+    match suffix {
+        "m" => v / 1000.0,
+        "Ki" => v * 1024.0,
+        "Mi" => v * 1024.0 * 1024.0,
+        "Gi" => v * 1024.0 * 1024.0 * 1024.0,
+        "k" => v * 1000.0,
+        "M" => v * 1e6,
+        "G" => v * 1e9,
+        _ => v,
+    }
+}
+
+/// Live usage from the Metrics API: per node, CPU/mem vs allocatable with
+/// percentages; top pods by memory and by CPU. This is what turns "no
+/// pressure" into the numbers a report can quote.
+async fn resource_usage(client: &kube::Client, max_pods: u32) -> CheckResult {
+    // The Metrics API is fetched raw: k8s-openapi 0.26 does not ship the
+    // metrics types, and the JSON shapes we need are small and stable.
+    let req = |path: &str| http::Request::builder().uri(path).body(Vec::new()).map_err(|e| e.to_string());
+    let nodes_raw = client.request_text(req("/apis/metrics.k8s.io/v1beta1/nodes")?).await.map_err(|e| e.to_string())?;
+    let pods_raw = client.request_text(req("/apis/metrics.k8s.io/v1beta1/pods")?).await.map_err(|e| e.to_string())?;
+    let nodes_json: Value = serde_json::from_str(&nodes_raw).map_err(|e| e.to_string())?;
+    let pods_json: Value = serde_json::from_str(&pods_raw).map_err(|e| e.to_string())?;
+
+    // Allocatable per node, from core/v1 nodes.
+    let node_list: kube::Api<k8s_openapi::api::core::v1::Node> = kube::Api::all(client.clone());
+    let node_list = node_list.list(&kube::api::ListParams::default()).await.map_err(|e| e.to_string())?;
+    let mut allocatable: std::collections::BTreeMap<_, _> = std::collections::BTreeMap::default();
+    for n in &node_list.items {
+        let name = n.metadata.name.clone().unwrap_or_default();
+        let a = n.status.as_ref().and_then(|s| s.allocatable.as_ref());
+        let cores = a.and_then(|a| a.get("cpu")).map_or(0.0, |q| parse_quantity(&q.0));
+        let bytes = a.and_then(|a| a.get("memory")).map_or(0.0, |q| parse_quantity(&q.0));
+        allocatable.insert(name, (cores, bytes));
+    }
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut node_rows: Vec<Value> = Vec::new();
+    for m in nodes_json.get("items").and_then(Value::as_array).into_iter().flatten() {
+        let name = m.pointer("/metadata/name").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let Some((alloc_cores, alloc_bytes)) = allocatable.get(&name) else { continue };
+        let cpu_cores = m.pointer("/usage/cpu").and_then(Value::as_str).map_or(0.0, parse_quantity);
+        let mem_bytes = m.pointer("/usage/memory").and_then(Value::as_str).map_or(0.0, parse_quantity);
+        let cpu_pct = if *alloc_cores > 0.0 { (cpu_cores / *alloc_cores * 1000.0).round() / 10.0 } else { 0.0 };
+        let mem_pct = if *alloc_bytes > 0.0 { (mem_bytes / *alloc_bytes * 1000.0).round() / 10.0 } else { 0.0 };
+        node_rows.push(json!({
+            "node": name,
+            "cpu_cores": (cpu_cores * 100.0).round() / 100.0,
+            "cpu_percent": cpu_pct,
+            "cpu_allocatable_cores": alloc_cores,
+            "mem_mib": (mem_bytes / 1_048_576.0 * 10.0).round() / 10.0,
+            "mem_percent": mem_pct,
+            "mem_allocatable_mib": (alloc_bytes / 1_048_576.0 * 10.0).round() / 10.0,
+        }));
+    }
+    node_rows.sort_by(|a, b| {
+        let k = |v: &Value| v.get("mem_percent").and_then(Value::as_f64).unwrap_or(0.0);
+        k(b).total_cmp(&k(a))
+    });
+
+    let mut pod_rows: Vec<Value> = Vec::new();
+    for p in pods_json.get("items").and_then(Value::as_array).into_iter().flatten() {
+        let ns = p.pointer("/metadata/namespace").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let name = p.pointer("/metadata/name").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let (cpu_m, mem_b) = p.get("containers").and_then(Value::as_array).into_iter().flatten().fold((0.0, 0.0), |(c, m), ct| {
+            let u = ct.get("usage").cloned().unwrap_or(Value::Null);
+            (c + u.get("cpu").and_then(Value::as_str).map_or(0.0, parse_quantity), m + u.get("memory").and_then(Value::as_str).map_or(0.0, parse_quantity))
+        });
+        pod_rows.push(json!({
+            "namespace": ns, "pod": name,
+            "cpu_cores": (cpu_m * 1000.0).round() / 1000.0,
+            "mem_mib": (mem_b / 1_048_576.0 * 10.0).round() / 10.0,
+        }));
+    }
+    let top = |rows: &mut Vec<Value>, key: &str, max: u32| {
+        rows.sort_by(|a, b| {
+            let k = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            k(b, key).total_cmp(&k(a, key))
+        });
+        rows.iter().take(usize::try_from(max).unwrap_or(usize::MAX)).cloned().collect::<Vec<_>>()
+    };
+    let by_mem = top(&mut pod_rows.clone(), "mem_mib", max_pods);
+    let by_cpu = top(&mut pod_rows, "cpu_cores", max_pods);
+
+    Ok(json!({
+        "measured_at": now,
+        "nodes": node_rows,
+        "top_pods_by_memory": by_mem,
+        "top_pods_by_cpu": by_cpu,
+        "pod_count": pods_json.get("items").and_then(Value::as_array).map_or(0, std::vec::Vec::len),
+    }))
 }
 
 fn default_log_lines() -> i64 {
@@ -96,6 +207,7 @@ pub async fn run(cfg: &CheckConfig, client: &kube::Client, http: &reqwest::Clien
         CheckConfig::HostOrphans { file, older_than_hours } => host_orphans(file, *older_than_hours),
         CheckConfig::HttpProbe { url, expect, timeout_secs } => http_probe(http, url, *expect, *timeout_secs).await,
         CheckConfig::CronJobAge { namespace, name, max_age_hours } => cronjob_age(client, namespace, name, *max_age_hours).await,
+        CheckConfig::ResourceUsage { top } => resource_usage(client, *top).await,
         CheckConfig::Sql { url_file, query } => sql(url_file, query).await,
     }
 }

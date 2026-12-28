@@ -118,6 +118,7 @@ name = "agents-observer"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "http",
  "http-body-util",
  "k8s-openapi",
  "kube",
