@@ -242,6 +242,20 @@ async fn tool_call(w: &World, tool: &str, args: Value) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
+async fn an_oversized_llm_body_is_a_json_413_not_a_bare_null() {
+    let Some(w) = world(10_000).await else { return };
+    // MAX_BODY is 256 KB. Measured 2026-12-20/30: axum's DefaultBodyLimit answered
+    // a 387 KB crashloop transcript with an empty plain-text 413, which the runner
+    // logged as `413: null` — undiagnosable. Now it is a JSON error naming the limit.
+    let big = "x".repeat(300 * 1024);
+    let (s, v) = call(&w.app, Some("agent-token"), "/v1/llm", Some(json!({"messages": [{"role": "user", "content": big}]}))).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    let msg = v["error"].as_str().unwrap_or_default();
+    assert!(msg.contains("262144-byte limit"), "expected a named limit, got {v}");
+    assert!(msg.contains("shorten the transcript"), "{v}");
+}
+
+#[tokio::test]
 async fn only_running_agents_with_a_valid_token_get_in() {
     let Some(w) = world(10_000).await else { return };
     assert_eq!(call(&w.app, None, "/v1/heartbeat", Some(json!({}))).await.0, StatusCode::UNAUTHORIZED);
@@ -419,6 +433,34 @@ async fn a_result_that_says_error_marks_the_run_failed() {
     assert_eq!(s, StatusCode::OK);
     let row = w.gw.store.agent(&w.agent).await.unwrap().unwrap();
     assert_eq!(row.status, "failed", "an error result must not read as a finished run");
+}
+
+#[tokio::test]
+async fn a_budget_walled_runner_goes_silent_and_trips_the_stall_alert() {
+    let Some(w) = world(200).await else { return };
+    let owner = sqlx::PgPool::connect(&w.db_url).await.unwrap();
+    let ask = || call(&w.app, Some("agent-token"), "/v1/llm", Some(json!({"messages": [{"role": "user", "content": "hi"}]})));
+    assert_eq!(ask().await.0, StatusCode::OK);
+    assert_eq!(ask().await.0, StatusCode::OK);
+    // Measured Dec 30: a runner whose reply broke spent its whole budget in 90 s and
+    // then retried /v1/llm every 5 min for 19 h. The extractor heartbeated on the
+    // refused call, so the agent never looked stalled. A refused call must not count.
+    sqlx::query("UPDATE agents SET last_heartbeat = now() - interval '2 hours'").execute(&owner).await.unwrap();
+    assert_eq!(ask().await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(w.gw.check_stalls().await.unwrap(), 1, "a refused call leaves the agent silent");
+}
+
+#[tokio::test]
+async fn an_admitted_llm_call_heartbeats_and_clears_a_stall() {
+    let Some(w) = world(10_000).await else { return };
+    let owner = sqlx::PgPool::connect(&w.db_url).await.unwrap();
+    sqlx::query("UPDATE agents SET last_heartbeat = now() - interval '2 hours'").execute(&owner).await.unwrap();
+    assert_eq!(w.gw.check_stalls().await.unwrap(), 1);
+    let (s, _) = call(&w.app, Some("agent-token"), "/v1/llm", Some(json!({"messages": [{"role": "user", "content": "hi"}]}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let events: Vec<_> = w.gw.store.audit_all().await.unwrap().into_iter().map(|e| e.event).collect();
+    assert!(events.contains(&"agent.stall_cleared".to_owned()));
+    assert_eq!(w.gw.check_stalls().await.unwrap(), 0);
 }
 
 #[tokio::test]

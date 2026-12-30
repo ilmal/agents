@@ -483,7 +483,11 @@ impl FromRequestParts<Arc<Gateway>> for AgentCtx {
             .filter(|t| i64::from(t.version) == i64::from(row.template_version))
             .cloned()
             .ok_or_else(|| refuse("template-changed", StatusCode::FORBIDDEN, "template changed since spawn"))?;
-        if g.store.heartbeat(&row.id).await.map_err(unavailable)? {
+        // A refused model call must not count as a heartbeat: a runner sleeping
+        // on the budget wall retries /v1/llm every five minutes and would
+        // otherwise look alive forever, so the stall alert could never fire.
+        // The llm handler heartbeats once the call is admitted.
+        if parts.uri.path() != "/v1/llm" && g.store.heartbeat(&row.id).await.map_err(unavailable)? {
             let _ = g.store.audit("gateway", Some(&row.id), "agent.stall_cleared", json!({})).await;
         }
         let task = row.request.get("task_payload").cloned().unwrap_or(Value::Null);
@@ -621,7 +625,24 @@ fn llm_body(cfg: &LlmConfig, body: &Value) -> Result<(Value, i64), String> {
     Ok((Value::Object(out), max))
 }
 
-async fn llm(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(body): Json<Value>) -> Response {
+#[allow(clippy::too_many_lines)] // one linear decision path; splitting hides the order of checks
+async fn llm(State(g): State<Arc<Gateway>>, a: AgentCtx, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let body = match body {
+        Ok(Json(b)) => b,
+        Err(e) => {
+            // An oversized body used to arrive as a bare 413 with no JSON body,
+            // which the runner logged as `413: null` — undiagnosable. Say what
+            // happened and how big the limit is.
+            let status = e.status();
+            let detail = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                format!("request body is over the gateway's {MAX_BODY}-byte limit; shorten the transcript")
+            } else {
+                e.body_text()
+            };
+            let _ = g.store.audit("gateway", Some(&a.id), "llm.refused", json!({ "reason": detail })).await;
+            return err(status, &detail);
+        }
+    };
     let Some(cfg) = g.cfg.llm.as_ref() else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "no model upstream configured");
     };
@@ -638,7 +659,14 @@ async fn llm(State(g): State<Arc<Gateway>>, a: AgentCtx, Json(body): Json<Value>
     let reserve = input_estimate.saturating_add(max);
     let budget = g.cfg.budgets.per_template.get(&a.template.id).copied().unwrap_or(g.cfg.budgets.default_tokens);
     match g.store.reserve_tokens(&a.id, reserve, budget).await {
-        Ok(true) => {}
+        Ok(true) => match g.store.heartbeat(&a.id).await {
+            Ok(cleared) => {
+                if cleared {
+                    let _ = g.store.audit("gateway", Some(&a.id), "agent.stall_cleared", json!({})).await;
+                }
+            }
+            Err(e) => return store_err(&e),
+        },
         Ok(false) => {
             let used = g.store.tokens_used(&a.id).await.unwrap_or_default();
             tracing::warn!(alert = "llm.budget_exhausted", agent = %a.id, used, budget, "model budget exhausted; call refused, agent left running");
