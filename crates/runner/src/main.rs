@@ -30,14 +30,27 @@ const BUDGET_PAUSE: Duration = Duration::from_mins(5);
 /// How often an idle session says in its log that it is still waiting.
 const IDLE_REPORT: Duration = Duration::from_mins(30);
 /// Transcript compaction: keep the system prompt, the task, and this many
-/// recent messages whole; older tool outputs are cut to `TOOL_KEEP_CHARS`.
+/// recent messages whole; older tool outputs have their long strings shrunk.
 /// Measured 2026-12-16: a 12-step sweep sent 45.8k prompt tokens against 1.5k
 /// completion — the whole transcript was resent every step, so token spend
-/// grew quadratically with steps. Compaction keeps the recent steps intact
-/// and the task pinned: the model still sees what it just did, and the
-/// evidence it already drew conclusions from is named, not silently lost.
+/// grew quadratically with steps.
+///
+/// Shrinking is structure-aware: the tool JSON is parsed and only string
+/// values longer than `SHRINK_STRING_CAP` are cut (head+tail around an
+/// omitted-count marker). The first cut at 600 raw chars ate the `pod` name
+/// out of crashloop output — it sits after a 2.5k `log_tail`, so every
+/// fleet-status run from Dec 24–29 reported the pods as "truncated".
 const COMPACT_KEEP_RECENT: usize = 6;
-const TOOL_KEEP_CHARS: usize = 600;
+const SHRINK_STRING_CAP: usize = 1600;
+const SHRINK_STRING_HEAD: usize = 1200;
+/// The whole message must exceed this before compaction tries to parse it.
+const COMPACT_MIN_CHARS: usize = 2000;
+/// A fresh tool result larger than this is shrunk before it enters the
+/// transcript (the gateway's request body limit is 256 KB; a 387 KB result
+/// once earned a 413 and killed the run).
+const NEW_TOOL_MAX_CHARS: usize = 40_000;
+/// Hard ceiling after shrinking: the message head+tail keep this many chars.
+const NEW_TOOL_HARD_CHARS: usize = 32_000;
 
 struct Gw {
     url: String,
@@ -182,9 +195,10 @@ async fn run_tool(gw: &Gw, name: &str, args: &Value) -> Result<Value, String> {
 ///
 /// Only messages older than the last `COMPACT_KEEP_RECENT` are touched, and
 /// only those whose text carries the `Tool ... returned (data):` marker — the
-/// system prompt, the task and the recent steps stay whole. Truncated output
-/// keeps its head (usually the shape) and says how much was cut, so the model
-/// knows something was dropped rather than trusting a half sentence.
+/// system prompt, the task and the recent steps stay whole. The payload is
+/// parsed and long string values are cut head+tail; keys, numbers and short
+/// strings (pod names, ids, statuses) survive intact. A message that is not
+/// parseable JSON falls back to a raw head cut.
 fn compact(messages: &mut [Value]) {
     if messages.len() <= COMPACT_KEEP_RECENT + 2 {
         return;
@@ -193,15 +207,78 @@ fn compact(messages: &mut [Value]) {
     let Some(old_window) = messages.get_mut(2..cut) else { return };
     for m in old_window {
         let Some(content) = m.get("content").and_then(Value::as_str) else { continue };
-        if !content.starts_with("Tool ") || content.len() <= TOOL_KEEP_CHARS + 120 {
+        if !content.starts_with("Tool ") || content.len() <= COMPACT_MIN_CHARS {
             continue;
         }
-        let head: String = content.chars().take(TOOL_KEEP_CHARS).collect();
-        let dropped = content.chars().count().saturating_sub(TOOL_KEEP_CHARS);
-        let trimmed = format!("{head}\n[older tool output truncated: {dropped} chars dropped]");
+        let trimmed = shrink_tool_message(content);
         if let Some(obj) = m.as_object_mut() {
             obj.insert("content".to_owned(), Value::String(trimmed));
         }
+    }
+}
+
+/// Wrap shape the runner puts around a tool result:
+/// `Tool <name> returned (data):\n<data>\n<json>\n</data>`.
+fn shrink_tool_message(content: &str) -> String {
+    let json_at = content.find("<data>\n").map(|i| i + 7);
+    let json_end = content.rfind("\n</data>");
+    match (json_at, json_end) {
+        (Some(a), Some(b)) if a < b => {
+            let body = content.get(a..b).unwrap_or_default();
+            match serde_json::from_str::<Value>(body) {
+                Ok(mut v) => {
+                    shrink_value(&mut v);
+                    let shrunk = v.to_string();
+                    let head = content.get(..a).unwrap_or_default();
+                    if shrunk.len() < body.len() {
+                        format!("{head}{shrunk}\n</data>")
+                    } else {
+                        content.to_owned()
+                    }
+                }
+                Err(_) => raw_head_cut(content),
+            }
+        }
+        _ => raw_head_cut(content),
+    }
+}
+
+fn raw_head_cut(content: &str) -> String {
+    let head: String = content.chars().take(SHRINK_STRING_HEAD).collect();
+    let dropped = content.chars().count().saturating_sub(SHRINK_STRING_HEAD);
+    format!("{head}\n[older tool output truncated: {dropped} chars dropped]")
+}
+
+/// Last resort for a fresh result still too large after shrinking: keep this
+/// many chars head+tail around an omitted count.
+fn raw_head_cut_tail(content: &str, cap: usize) -> String {
+    let len = content.chars().count();
+    if len <= cap {
+        return content.to_owned();
+    }
+    let head_n = cap / 2;
+    let tail_n = cap.saturating_sub(head_n);
+    let head: String = content.chars().take(head_n).collect();
+    let tail: String = content.chars().skip(len.saturating_sub(tail_n)).collect();
+    let omitted = len.saturating_sub(head_n + tail_n);
+    format!("{head}\n[output shortened: {omitted} chars omitted]\n{tail}")
+}
+
+fn shrink_value(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            let len = s.chars().count();
+            if len > SHRINK_STRING_CAP {
+                let head: String = s.chars().take(SHRINK_STRING_HEAD).collect();
+                let tail_n = SHRINK_STRING_CAP.saturating_sub(SHRINK_STRING_HEAD).max(1);
+                let tail: String = s.chars().skip(len.saturating_sub(tail_n)).collect();
+                let omitted = len.saturating_sub(head.chars().count() + tail.chars().count());
+                *s = format!("{head}\n[… {omitted} chars omitted …]\n{tail}");
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(shrink_value),
+        Value::Object(o) => o.values_mut().for_each(shrink_value),
+        _ => {}
     }
 }
 
@@ -239,7 +316,22 @@ async fn turn(gw: &Gw, messages: &mut Vec<Value>, max_tokens: u64) -> Result<Val
                 Some((name, args)) => {
                     let out = run_tool(gw, &name, &args).await?;
                     eprintln!("step {step}: tool {name} -> {}", clip(&out.to_string(), 200));
-                    format!("Tool {name} returned (data):\n<data>\n{out}\n</data>")
+                    let msg = format!("Tool {name} returned (data):\n<data>\n{out}\n</data>");
+                    if msg.len() > NEW_TOOL_MAX_CHARS {
+                        // Measured 2026-12-20: one 387 KB crashloop result pushed the
+                        // next /v1/llm body over the gateway's 256 KB limit → 413: null,
+                        // and the run died. Shrink the fresh result too (compaction
+                        // only touches older messages).
+                        let shrunk = shrink_tool_message(&msg);
+                        eprintln!("step {step}: tool {name} output shrunk {} -> {} chars", msg.len(), shrunk.len());
+                        if shrunk.len() > NEW_TOOL_MAX_CHARS {
+                            raw_head_cut_tail(&shrunk, NEW_TOOL_HARD_CHARS)
+                        } else {
+                            shrunk
+                        }
+                    } else {
+                        msg
+                    }
                 }
                 None => "Your reply must have \"tool\" and \"arguments\", or \"final\".".to_owned(),
             },
@@ -400,7 +492,7 @@ mod tests {
 
     #[test]
     fn compacts_only_old_tool_output_and_keeps_the_task_and_recent_steps() {
-        let big = "x".repeat(TOOL_KEEP_CHARS + 500);
+        let big = "x".repeat(SHRINK_STRING_CAP + 500);
         let tool = |s: &str| json!({"role": "user", "content": format!("Tool observe returned (data):\n<data>\n{s}\n</data>")});
         let mut msgs: Vec<Value> = vec![
             json!({"role": "system", "content": "sys"}),
@@ -420,6 +512,37 @@ mod tests {
         let recent = msgs[msgs.len() - 1]["content"].as_str().unwrap();
         assert!(recent.contains(&big));
         assert!(msgs[2]["content"].as_str().unwrap().starts_with('{'));
+    }
+
+    #[test]
+    fn compaction_keeps_pod_names_when_the_log_tail_is_long() {
+        // Measured 2026-12-24..29: fleet-status called crashloop first and
+        // reported the pods as "truncated" because the raw 600-char cut landed
+        // inside log_tail — the pod name sits after it in the JSON.
+        let payload = json!({"output": {"unhealthy": [{
+            "log_tail": "e".repeat(2500),
+            "namespace": "gradr-dev",
+            "phase": "Running",
+            "pod": "wt-4581-745b5c5bdf-n2b66",
+            "reason": "CrashLoopBackOff",
+            "restarts": 5035
+        }]}});
+        let tool = json!({"role": "user", "content": format!("Tool observe returned (data):\n<data>\n{payload}\n</data>")});
+        let mut msgs: Vec<Value> = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "<data>task</data>"}),
+        ];
+        for _ in 0..4 {
+            msgs.push(json!({"role": "assistant", "content": "{\"tool\": \"observe\", \"arguments\": {\"check\": \"crashloop\"}}"}));
+            msgs.push(tool.clone());
+        }
+        compact(&mut msgs);
+        let old = msgs[3]["content"].as_str().unwrap();
+        assert!(old.contains("wt-4581-745b5c5bdf-n2b66"), "pod name lost: {old}");
+        assert!(old.contains("CrashLoopBackOff"));
+        assert!(old.contains("\"restarts\":5035"));
+        assert!(old.contains("chars omitted"));
+        assert!(old.chars().count() < 2000);
     }
 
     #[test]

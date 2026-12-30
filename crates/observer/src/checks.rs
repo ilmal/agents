@@ -306,9 +306,27 @@ fn restarts_of(statuses: &[k8s_openapi::api::core::v1::ContainerStatus]) -> i32 
     statuses.iter().map(|c| c.restart_count).sum()
 }
 
+/// Cap on pods returned with log tails. Measured 2026-12-20: a Failed-pod
+/// pile-up returned 3079 entries (~387 KB), the gateway's 256 KB body limit
+/// answered 413: null and the crashloop-triage run died with no report.
+/// Crashlooping pods are listed first, then down pods, then Failed ones;
+/// `total_unhealthy` and `omitted` say how many were left out.
+const MAX_CRASHLOOP_PODS: usize = 25;
+/// Per-pod log tail kept: 25 × 2500 stays far below the 256 KB body limit.
+const MAX_LOG_TAIL_CHARS: usize = 2500;
+
 async fn crash_loop(client: &kube::Client, namespaces: &[String], log_lines: i64) -> CheckResult {
     use k8s_openapi::api::core::v1::Pod;
-    let mut bad = Vec::new();
+    // (priority, restarts, namespace, pod, phase, reason) — logs fetched after the cap.
+    struct Bad {
+        priority: u8,
+        restarts: i32,
+        namespace: String,
+        name: String,
+        phase: String,
+        reason: String,
+    }
+    let mut bad: Vec<Bad> = Vec::new();
     for ns in namespaces {
         let api: kube::Api<Pod> = kube::Api::namespaced(client.clone(), ns);
         let Ok(list) = api.list(&kube::api::ListParams::default()).await else { continue };
@@ -335,12 +353,27 @@ async fn crash_loop(client: &kube::Client, namespaces: &[String], log_lines: i64
                 .filter_map(|c| c.state.as_ref().and_then(|s| s.waiting.as_ref()).and_then(|w| w.reason.clone()))
                 .collect::<Vec<_>>()
                 .join(",");
-            let log = api.logs(&name, &kube::api::LogParams { tail_lines: Some(log_lines), ..Default::default() }).await.unwrap_or_default();
-            let tail: String = log.chars().take(4000).collect();
-            bad.push(json!({ "namespace": ns, "pod": name, "phase": phase, "restarts": restarts, "reason": reason, "log_tail": tail }));
+            let priority = if crash {
+                0
+            } else if !matches!(phase.as_str(), "Failed" | "Unknown") {
+                1
+            } else {
+                2
+            };
+            bad.push(Bad { priority, restarts, namespace: ns.clone(), name, phase, reason });
         }
     }
-    Ok(json!({ "unhealthy": bad }))
+    let total = bad.len();
+    bad.sort_by(|a, b| (a.priority, b.restarts).cmp(&(b.priority, a.restarts)));
+    bad.truncate(MAX_CRASHLOOP_PODS);
+    let mut out = Vec::new();
+    for b in &bad {
+        let api: kube::Api<Pod> = kube::Api::namespaced(client.clone(), &b.namespace);
+        let log = api.logs(&b.name, &kube::api::LogParams { tail_lines: Some(log_lines), ..Default::default() }).await.unwrap_or_default();
+        let tail: String = log.chars().take(MAX_LOG_TAIL_CHARS).collect();
+        out.push(json!({ "namespace": b.namespace, "pod": b.name, "phase": b.phase, "restarts": b.restarts, "reason": b.reason, "log_tail": tail }));
+    }
+    Ok(json!({ "unhealthy": out, "total_unhealthy": total, "omitted": total.saturating_sub(out.len()) }))
 }
 
 async fn storage(client: &kube::Client) -> CheckResult {
@@ -477,6 +510,10 @@ async fn sql(url_file: &str, query: &str) -> CheckResult {
 #[cfg(test)]
 mod tests {
     use super::parse_quantity;
+
+    // 25 pods x (2500-char tail + ~400 chars of metadata) must stay far below
+    // the gateway's 256 KB request limit (the Dec 20 387 KB 413).
+    const _: () = assert!(super::MAX_CRASHLOOP_PODS * (super::MAX_LOG_TAIL_CHARS + 400) < 200_000);
 
     #[test]
     fn parses_the_suffixes_kubernetes_actually_emits() {
