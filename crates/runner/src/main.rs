@@ -27,6 +27,26 @@ use serde_json::{Value, json};
 const APPROVAL_POLL: Duration = Duration::from_secs(10);
 /// How long to wait after the gateway reports an exhausted token budget.
 const BUDGET_PAUSE: Duration = Duration::from_mins(5);
+/// Pauses between retries when the model upstream is down (gateway 502/503/504).
+/// The llm-service watchdog backs off 300 s after an upstream timeout, so the
+/// later pauses are the ones that usually succeed. After the last pause the
+/// run fails with the gateway's error instead of waiting forever.
+const UPSTREAM_PAUSES: [Duration; 6] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+    Duration::from_secs(300),
+    Duration::from_secs(300),
+];
+/// Identical unusable replies in a row before the run fails with a report.
+/// Measured 2026-12-30: fleet-status a-edaeb370 sent a truncated {"final": ...}
+/// missing its last `}`, got a generic "Reply with exactly one JSON object.",
+/// and repeated the same broken text 14 times until the 200k budget was gone.
+/// The repair handles that exact shape; this is the backstop for any other loop.
+const MAX_IDENTICAL_BAD_REPLIES: usize = 4;
+/// Cap for one message when an oversized transcript (413) needs to be cut.
+const EMERGENCY_MSG_CAP: usize = 8000;
 /// How often an idle session says in its log that it is still waiting.
 const IDLE_REPORT: Duration = Duration::from_mins(30);
 /// Transcript compaction: keep the system prompt, the task, and this many
@@ -70,7 +90,11 @@ impl Gw {
         }
         let r = rq.send().await.map_err(|e| e.to_string())?;
         let status = r.status().as_u16();
-        let v = r.json().await.unwrap_or(Value::Null);
+        // A non-JSON error body (a plain-text 413 from the body limit, a proxy's
+        // 502 page) is kept as a string so the log says what happened instead
+        // of `null`.
+        let text = r.text().await.unwrap_or_default();
+        let v = serde_json::from_str(&text).unwrap_or(if text.is_empty() { Value::Null } else { Value::String(text) });
         Ok((status, v))
     }
 
@@ -100,6 +124,87 @@ fn json_in(text: &str) -> Option<Value> {
         let rest = text.get(i..)?;
         serde_json::Deserializer::from_str(rest).into_iter::<Value>().next()?.ok().filter(Value::is_object)
     })
+}
+
+/// Close a reply the model stopped mid-JSON: drop an unfinished string or
+/// escape, then append the closers the open brackets are missing. Measured
+/// 2026-12-30 (fleet-status a-edaeb370): a `{"final": {...}}` reply that lost
+/// its last `}` was rejected, and the model then repeated the identical
+/// broken text 14 times — burning 192,927 of 200,000 tokens — because the
+/// runner had no way to say "you stopped one brace short".
+fn close_truncated_json(text: &str) -> String {
+    let mut stack: Vec<char> = Vec::new();
+    let (mut in_str, mut esc) = (false, false);
+    for ch in text.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' | '[' => stack.push(ch),
+            '}' | ']' => match stack.pop() {
+                Some(_) => {}
+                None => return text.to_owned(),
+            },
+            _ => {}
+        }
+    }
+    if stack.is_empty() && !in_str && !esc {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    if esc {
+        out.pop();
+    }
+    if in_str {
+        out.push('"');
+    }
+    for o in stack.iter().rev() {
+        out.push(if *o == '{' { '}' } else { ']' });
+    }
+    out
+}
+
+/// Turn a model reply into the object to act on: a direct parse when it is a
+/// usable `final`/tool call, else the same parse after closing a truncated
+/// reply. `json_in` alone is not enough: on `{"final": {"report": {…}}` missing
+/// its last `}` it happily returns the *inner* `report` object, which has no
+/// `final` or `tool` key.
+fn decode_reply(text: &str) -> Option<(Value, bool)> {
+    let usable = |v: &Value| v.as_object().is_some_and(|m| m.contains_key("final") || tool_call(m).is_some());
+    if let Some(v) = json_in(text)
+        && usable(&v)
+    {
+        return Some((v, false));
+    }
+    let repaired = close_truncated_json(text);
+    if repaired != text
+        && let Some(v) = json_in(&repaired)
+        && usable(&v)
+    {
+        return Some((v, true));
+    }
+    None
+}
+
+/// Why a reply could not be used, for the message sent back to the model.
+fn parse_failure_hint(text: &str) -> String {
+    let err = text.match_indices('{').find_map(|(i, _)| {
+        text.get(i..)
+            .and_then(|rest| serde_json::Deserializer::from_str(rest).into_iter::<Value>().next())
+            .and_then(Result::err)
+    });
+    match err {
+        Some(e) => format!("Your reply was not valid JSON ({e}). Reply with exactly one JSON object and nothing else."),
+        None => "Reply with exactly one JSON object and nothing else.".to_owned(),
+    }
 }
 
 /// A tool call in the reply: `tool` (or `name`) plus `arguments` (or `args`/`input`; `{}` if absent).
@@ -286,33 +391,75 @@ fn shrink_value(v: &mut Value) {
 ///
 /// No step ceiling: a run ends when the model answers, a person ends it, or
 /// the pod is killed. An exhausted budget pauses and retries rather than
-/// ending the run — ending it stays a person's decision.
+/// ending the run — ending it stays a person's decision. While walled it does
+/// NOT heartbeat, so the gateway's stall alert sees the run stop moving.
 async fn turn(gw: &Gw, messages: &mut Vec<Value>, max_tokens: u64) -> Result<Value, String> {
     let mut step = 0_usize;
+    let mut upstream_tries = 0_usize;
+    let mut bad_reply = (String::new(), 0_usize);
     loop {
         step += 1;
-        let heartbeat = gw.post("/v1/heartbeat", &json!({})).await;
-        if let Err(e) = heartbeat {
-            eprintln!("heartbeat failed: {e}");
-        }
         compact(messages);
-        let (s, reply) = gw.post("/v1/llm", &json!({ "messages": messages, "max_tokens": max_tokens })).await?;
-        if s == 429 {
-            eprintln!("token budget exhausted at step {step}; waiting before trying again");
-            tokio::time::sleep(BUDGET_PAUSE).await;
+        let (s, reply) = loop {
+            let (s, reply) = gw.post("/v1/llm", &json!({ "messages": messages, "max_tokens": max_tokens })).await?;
+            if s == 429 {
+                eprintln!("token budget exhausted at step {step}; waiting before trying again");
+                tokio::time::sleep(BUDGET_PAUSE).await;
+                continue;
+            }
+            break (s, reply);
+        };
+        if s == 413 {
+            // The gateway's body limit refused the transcript. Compaction only
+            // touched old tool output; cut every non-system message hard once.
+            eprintln!("step {step}: gateway answered 413 (body too large); shrinking the transcript");
+            for m in messages.iter_mut().skip(1) {
+                if let Some(c) = m.get("content").and_then(Value::as_str)
+                    && c.len() > EMERGENCY_MSG_CAP
+                {
+                    let cut = raw_head_cut_tail(c, EMERGENCY_MSG_CAP);
+                    if let Some(o) = m.as_object_mut() {
+                        o.insert("content".into(), Value::String(cut));
+                    }
+                }
+            }
             continue;
+        }
+        if matches!(s, 502..=504) {
+            // The model upstream is down / restarting (the llm-service watchdog
+            // backs off 300 s after an upstream timeout). Measured 2026-12-30:
+            // two runs died on a single 503 while the upstream recovered a
+            // minute later. Wait it out, bounded.
+            if let Some(pause) = UPSTREAM_PAUSES.get(upstream_tries) {
+                upstream_tries += 1;
+                eprintln!("step {step}: gateway answered {s} (upstream unavailable); retry {upstream_tries} in {}s", pause.as_secs());
+                tokio::time::sleep(*pause).await;
+                continue;
+            }
+            return Err(format!("model: gateway answered {s}: {reply}"));
         }
         if s != 200 {
             return Err(format!("model: gateway answered {s}: {reply}"));
         }
+        upstream_tries = 0;
+        let heartbeat = gw.post("/v1/heartbeat", &json!({})).await;
+        if let Err(e) = heartbeat {
+            eprintln!("heartbeat failed: {e}");
+        }
         let text = reply_text(&reply);
         eprintln!("step {step}: {}", clip(&text, 300).replace('\n', " "));
-        messages.push(json!({ "role": "assistant", "content": text }));
-        let next = match json_in(&text) {
-            Some(Value::Object(o)) if o.contains_key("final") => {
+        messages.push(json!({ "role": "assistant", "content": text.clone() }));
+        let next = if let Some((v, repaired)) = decode_reply(&text) {
+            if repaired {
+                eprintln!("step {step}: reply was truncated JSON; closed it");
+            }
+            let Some(o) = v.as_object() else {
+                return Err("model: reply was not a JSON object".to_owned());
+            };
+            if o.contains_key("final") {
                 return Ok(json!({ "status": "done", "steps": step, "answer": o.get("final") }));
             }
-            Some(Value::Object(o)) => match tool_call(&o) {
+            match tool_call(o) {
                 Some((name, args)) => {
                     let out = run_tool(gw, &name, &args).await?;
                     eprintln!("step {step}: tool {name} -> {}", clip(&out.to_string(), 200));
@@ -334,8 +481,17 @@ async fn turn(gw: &Gw, messages: &mut Vec<Value>, max_tokens: u64) -> Result<Val
                     }
                 }
                 None => "Your reply must have \"tool\" and \"arguments\", or \"final\".".to_owned(),
-            },
-            _ => "Reply with exactly one JSON object.".to_owned(),
+            }
+        } else {
+            if bad_reply.0 == text {
+                bad_reply.1 += 1;
+            } else {
+                bad_reply = (text.clone(), 1);
+            }
+            if bad_reply.1 >= MAX_IDENTICAL_BAD_REPLIES {
+                return Err(format!("model: {} identical unusable replies in a row; last: {}", bad_reply.1, clip(&text, 180)));
+            }
+            parse_failure_hint(&text)
         };
         messages.push(json!({ "role": "user", "content": next }));
     }
@@ -474,6 +630,49 @@ mod tests {
         assert!(json_in("no json").is_none());
         assert_eq!(json_in("{\"tool\": \"echo\", \"arguments\": {}}\n{\"final\": 1}").unwrap()["tool"], "echo");
         assert_eq!(json_in("x {broken {\"final\": 2}").unwrap()["final"], 2);
+    }
+
+    #[test]
+    fn a_reply_that_lost_its_last_brace_is_repaired_as_final() {
+        // Measured 2026-12-30 (fleet-status a-edaeb370): `{"final": {"report": {…}}}`
+        // arrived with one `}` missing. json_in returned the inner report object,
+        // which has no final/tool key, so the runner rejected a perfectly good
+        // report. The repair closes the brace and yields the final answer.
+        let full = r#"{"final": {"report": {"1_node": "ok", "2_svc": [{"name": "api", "ms": 8}]}}}"#;
+        assert!(full.ends_with("}}}"));
+        let truncated = &full[..full.len() - 1];
+        assert!(json_in(truncated).is_some());
+        assert!(!json_in(truncated).unwrap().as_object().unwrap().contains_key("final"), "json_in must find a nested object here");
+        let (v, repaired) = decode_reply(truncated).unwrap();
+        assert!(repaired);
+        assert_eq!(v["final"]["report"]["1_node"], "ok");
+        let (v, repaired) = decode_reply(full).unwrap();
+        assert!(!repaired);
+        assert_eq!(v["final"]["report"]["1_node"], "ok");
+    }
+
+    #[test]
+    fn a_tool_call_stopped_mid_string_is_closed_and_parsed() {
+        let text = r#"{"tool": "observe", "arguments": {"check": "recent-ru"#;
+        let repaired = close_truncated_json(text);
+        assert_eq!(repaired, r#"{"tool": "observe", "arguments": {"check": "recent-ru"}}"#);
+        let v = json_in(&repaired).unwrap();
+        assert_eq!(v["arguments"]["check"], "recent-ru");
+    }
+
+    #[test]
+    fn close_leaves_valid_text_untouched_and_garbage_alone() {
+        assert_eq!(close_truncated_json(r#"{"final": 1}"#), r#"{"final": 1}"#);
+        assert_eq!(close_truncated_json("not json at all"), "not json at all");
+        // An unmatched closer cannot be repaired by appending.
+        assert_eq!(close_truncated_json(r#"{"final": 1}}"#), r#"{"final": 1}}"#);
+    }
+
+    #[test]
+    fn decode_rejects_replies_without_final_or_tool() {
+        assert!(decode_reply("{\"report\": {\"x\": 1}}").is_none());
+        assert!(decode_reply("hello").is_none());
+        assert!(decode_reply("{\"tool\": \"echo\"}").is_some());
     }
 
     #[test]
