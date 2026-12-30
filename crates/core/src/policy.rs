@@ -113,6 +113,7 @@ impl L1Report {
 
 /// Run every L1 check. `template` is `None` when the id isn't registered.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one linear list of checks; splitting hides the order
 pub fn check_spawn(
     req: &SpawnRequest,
     template: Option<&Template>,
@@ -206,6 +207,16 @@ pub fn check_spawn(
         format!("{} · {size} bytes", if req.task_payload.is_object() { "object" } else { "not an object" }),
     );
 
+    // The payload carries task text the agent can act on: at least one
+    // non-empty string value. A spawn whose payload has none launches a pod
+    // that reads `null` as its task and stops without saying why.
+    let has_text = payload_has_text(&req.task_payload);
+    push(
+        "task-text",
+        has_text,
+        if has_text { "task text present".into() } else { "the payload has no non-empty string value to give the agent as a task".into() },
+    );
+
     // Callback only over https, to an allowed host.
     let cb_ok = match &req.callback_url {
         None => true,
@@ -233,6 +244,20 @@ pub fn check_spawn(
     );
 
     L1Report { checks }
+}
+
+/// Whether the payload gives the agent any text to act on: a non-empty
+/// string at the top level or nested in it.
+fn payload_has_text(payload: &serde_json::Value) -> bool {
+    fn has_text(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => !s.trim().is_empty(),
+            serde_json::Value::Object(o) => o.values().any(has_text),
+            serde_json::Value::Array(a) => a.iter().any(has_text),
+            _ => false,
+        }
+    }
+    payload.is_object() && has_text(payload)
 }
 
 /// Host of an `https://` URL with no userinfo; `None` otherwise.
@@ -374,12 +399,29 @@ mod tests {
     }
 
     #[test]
+    fn payload_needs_task_text_the_agent_can_read() {
+        let (t, c) = (template("", "low", "{ kind: standard }"), caller(CallerKind::User, &["spawn:*"]));
+        let mut r = req(c);
+        let p = policy(&["catalog-analyst"]);
+        // {"goal": "weekly margins"} passes; an empty or text-less payload does not.
+        assert!(check_spawn(&r, Some(&t), Some(&p), Usage::default(), &ClusterCaps::default()).passed());
+        r.task_payload = serde_json::json!({});
+        assert_eq!(check_spawn(&r, Some(&t), Some(&p), Usage::default(), &ClusterCaps::default()).failed(), vec!["task-text"]);
+        r.task_payload = serde_json::json!({"max_tokens": 4096});
+        assert_eq!(check_spawn(&r, Some(&t), Some(&p), Usage::default(), &ClusterCaps::default()).failed(), vec!["task-text"]);
+        r.task_payload = serde_json::json!({"task": "   "});
+        assert_eq!(check_spawn(&r, Some(&t), Some(&p), Usage::default(), &ClusterCaps::default()).failed(), vec!["task-text"]);
+        r.task_payload = serde_json::json!({"task": "do it", "max_tokens": 4096});
+        assert!(check_spawn(&r, Some(&t), Some(&p), Usage::default(), &ClusterCaps::default()).passed());
+    }
+
+    #[test]
     fn payload_must_be_a_bounded_object() {
         let (t, c) = (template("", "low", "{ kind: standard }"), caller(CallerKind::User, &["spawn:*"]));
         let mut r = req(c);
         let p = policy(&["catalog-analyst"]);
         r.task_payload = serde_json::json!("just a string");
-        assert_eq!(check_spawn(&r, Some(&t), Some(&p), Usage::default(), &ClusterCaps::default()).failed(), vec!["payload-shape"]);
+        assert_eq!(check_spawn(&r, Some(&t), Some(&p), Usage::default(), &ClusterCaps::default()).failed(), vec!["payload-shape", "task-text"]);
         r.task_payload = serde_json::json!({"blob": "x".repeat(MAX_PAYLOAD_BYTES)});
         assert_eq!(check_spawn(&r, Some(&t), Some(&p), Usage::default(), &ClusterCaps::default()).failed(), vec!["payload-shape"]);
     }
@@ -417,7 +459,7 @@ mod tests {
         let c = caller(CallerKind::Mcp, &[]);
         let r = req(c);
         let rep = check_spawn(&r, None, None, Usage::default(), &ClusterCaps::default());
-        assert_eq!(rep.checks.len(), 9);
+        assert_eq!(rep.checks.len(), 10);
         assert!(Level::Low < Level::Critical);
     }
 }
