@@ -218,11 +218,30 @@ pub async fn run(cfg: &CheckConfig, client: &kube::Client, http: &reqwest::Clien
     }
 }
 
+/// Newest successful completion for a `CronJob`, from the jobs still listed
+/// and from the `CronJob`'s own status. The status keeps `lastSuccessfulTime`
+/// after the successful Job object is gone (`ttlSecondsAfterFinished`), which
+/// is the normal state an hour after a good run.
+fn newest_success(jobs: Option<(i64, String)>, cronjob: Option<i64>, name: &str) -> Option<(i64, String)> {
+    let from_cronjob = cronjob.map(|ts| (ts, format!("{name} (cronjob status)")));
+    match (jobs, from_cronjob) {
+        (Some(j), Some(c)) if j.0 >= c.0 => Some(j),
+        (_, Some(c)) => Some(c),
+        (j, None) => j,
+    }
+}
+
 /// A `CronJob`'s recent runs: newest successful completion, newest failure.
 async fn cronjob_age(client: &kube::Client, namespace: &str, name: &str, max_age_hours: u64) -> CheckResult {
-    use k8s_openapi::api::batch::v1::Job;
+    use k8s_openapi::api::batch::v1::{CronJob, Job};
     let api: kube::Api<Job> = kube::Api::namespaced(client.clone(), namespace);
     let list = api.list(&kube::api::ListParams::default()).await.map_err(|e| e.to_string())?;
+    let cronjobs: kube::Api<CronJob> = kube::Api::namespaced(client.clone(), namespace);
+    let cronjob_success = match cronjobs.get(name).await {
+        Ok(c) => c.status.as_ref().and_then(|s| s.last_successful_time.as_ref()).map(|t| t.0.timestamp()),
+        Err(kube::Error::Api(e)) if e.code == 404 => None,
+        Err(e) => return Err(e.to_string()),
+    };
     let now = std::time::SystemTime::now();
     let mut last_success: Option<(i64, String)> = None;
     let mut last_failure: Option<i64> = None;
@@ -255,6 +274,7 @@ async fn cronjob_age(client: &kube::Client, namespace: &str, name: &str, max_age
     }
     recent.sort_by(|a, b| b["job"].as_str().unwrap_or("").cmp(a["job"].as_str().unwrap_or("")));
     recent.truncate(5);
+    last_success = newest_success(last_success, cronjob_success, name);
     let now_ts = now.duration_since(std::time::UNIX_EPOCH).map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     // Hours to one decimal, computed in integer tenths to avoid float casts.
     let age_hours = |ts: i64| -> Option<Value> {
@@ -514,6 +534,19 @@ mod tests {
     // 25 pods x (2500-char tail + ~400 chars of metadata) must stay far below
     // the gateway's 256 KB request limit (the Dec 20 387 KB 413).
     const _: () = assert!(super::MAX_CRASHLOOP_PODS * (super::MAX_LOG_TAIL_CHARS + 400) < 200_000);
+
+    #[test]
+    fn a_cronjob_status_success_survives_the_jobs_ttl() {
+        // Measured 2026-12-30: the backup CronJob has ttlSecondsAfterFinished
+        // 3600, so a good Job is gone an hour later and the Job list is empty.
+        // The CronJob's own lastSuccessfulTime (18:53Z, 5 h old) is the truth;
+        // the check said "never succeeded" and backup-verify reported stale.
+        use super::newest_success;
+        assert_eq!(newest_success(None, Some(1_800), "backup"), Some((1_800, "backup (cronjob status)".into())));
+        assert_eq!(newest_success(Some((1_900, "backup-1900".into())), Some(1_800), "backup"), Some((1_900, "backup-1900".into())));
+        assert_eq!(newest_success(Some((1_800, "backup-1800".into())), Some(1_900), "backup"), Some((1_900, "backup (cronjob status)".into())));
+        assert_eq!(newest_success(None, None, "backup"), None);
+    }
 
     #[test]
     fn parses_the_suffixes_kubernetes_actually_emits() {
