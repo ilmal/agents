@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::CallerConfig;
-use crate::orchestrator::Orchestrator;
+use crate::orchestrator::{Orchestrator, SpawnResult};
 
 /// One scheduled agent.
 #[derive(Debug, Clone, Deserialize)]
@@ -130,6 +130,33 @@ pub struct Entry {
     parsed: Parsed,
 }
 
+/// Retry state for an entry whose scheduled spawn was refused only because the
+/// judge was unreachable. A judge refusal is a decision and is never retried;
+/// a transport failure is infrastructure, and the model upstream's own
+/// rate-limiter cools down for up to 30 minutes before answering again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retry {
+    /// Earliest next re-attempt.
+    next_at: time::OffsetDateTime,
+    /// Give up at this time; the scheduled run is then lost for the day.
+    until: time::OffsetDateTime,
+}
+
+/// How often a transport-failed schedule re-attempts.
+const RETRY_EVERY: time::Duration = time::Duration::minutes(5);
+/// How long it keeps trying. One window covers one 30-minute upstream
+/// cooldown; the window is never extended, so a dead upstream cannot wedge
+/// the scheduler into spawning yesterday's batch.
+const RETRY_WINDOW: time::Duration = time::Duration::minutes(60);
+
+/// The fail-closed denial that `combine` writes when the judge could not be
+/// reached — deliberately tagged `transport` so it stays distinguishable from
+/// a judge's own refusal (see `crate::store`'s history window, which excludes
+/// these same rows from what the judge is shown).
+fn is_transport_deny(reason: &str) -> bool {
+    reason.starts_with("L2: transport:")
+}
+
 /// Parse every schedule up front; a bad one is an error now, not at 02:00.
 pub fn parse_all(schedules: &[Schedule]) -> Result<Vec<Entry>, String> {
     schedules
@@ -156,9 +183,16 @@ impl Entry {
 }
 
 /// Run one scheduler tick at `when`: spawn every entry that fires this minute
-/// and has not already fired in it. Returns how many spawns were attempted.
-pub async fn tick(orch: &Arc<Orchestrator>, caller: &CallerConfig, entries: &mut [Entry], when: time::OffsetDateTime, last: &mut [Option<time::OffsetDateTime>]) -> usize {
-    use time::OffsetDateTime;
+/// and has not already fired in it, plus any entry waiting out a judge outage.
+/// Returns how many spawns were attempted.
+pub async fn tick(
+    orch: &Arc<Orchestrator>,
+    caller: &CallerConfig,
+    entries: &mut [Entry],
+    when: time::OffsetDateTime,
+    last: &mut [Option<time::OffsetDateTime>],
+    retry: &mut [Option<Retry>],
+) -> usize {
     let minute_floor = when.replace_second(0).unwrap_or(when).replace_nanosecond(0).unwrap_or(when);
     let (minute, hour) = (u32::from(when.minute()), hour_of(when));
     let dom = u32::from(when.day());
@@ -166,20 +200,40 @@ pub async fn tick(orch: &Arc<Orchestrator>, caller: &CallerConfig, entries: &mut
     let dow = u32::from(when.weekday().number_days_from_sunday());
     let mut spawned = 0;
     for (i, e) in entries.iter().enumerate() {
-        if !e.parsed.fires(minute, hour, dom, month, dow) {
+        // An expired window means the nightly run is lost: say so once and
+        // stand down, so yesterday's state never leaks into today's fire.
+        if let Some(slot) = retry.get_mut(i)
+            && let Some(r) = *slot
+            && when > r.until
+        {
+            *slot = None;
+            let _ = orch
+                .store
+                .audit("control", None, "schedule.retry_stopped", json!({ "template": e.schedule.template, "reason": format!("retry window expired at {}", r.until) }))
+                .await;
+        }
+        let fires_now = e.parsed.fires(minute, hour, dom, month, dow) && last.get(i).copied().flatten() != Some(minute_floor);
+        let retrying = matches!(retry.get(i), Some(Some(r)) if when >= r.next_at && when <= r.until);
+        if !fires_now && !retrying {
             continue;
         }
-        if last.get(i).copied().flatten() == Some(minute_floor) {
-            continue;
-        }
-        if let Some(slot) = last.get_mut(i) {
+        if fires_now
+            && let Some(slot) = last.get_mut(i)
+        {
             *slot = Some(minute_floor);
         }
         // Skip when this template already ran in the last half hour — typically
         // a chain from another agent (fleet-status chaining crashloop-triage
-        // ten minutes before the scheduler would run it again).
+        // ten minutes before the scheduler would run it again). On a retry that
+        // skip also means the nightly run happened another way: stand down.
         if let Ok(true) = orch.store.template_spawned_recently(e.schedule.template.as_str(), 30).await {
             let _ = orch.store.audit("control", None, "schedule.skip", json!({ "template": e.schedule.template, "reason": "template ran in the last 30 minutes" })).await;
+            if retrying {
+                if let Some(slot) = retry.get_mut(i) {
+                    *slot = None;
+                }
+                let _ = orch.store.audit("control", None, "schedule.retry_stopped", json!({ "template": e.schedule.template, "reason": "template ran in the last 30 minutes" })).await;
+            }
             continue;
         }
         let req = SpawnRequest {
@@ -192,7 +246,44 @@ pub async fn tick(orch: &Arc<Orchestrator>, caller: &CallerConfig, entries: &mut
         };
         match orch.spawn(caller, req).await {
             Ok(r) => {
-                spawned += 1;
+                let was_retried = retry.get(i).copied().flatten().is_some();
+                if let SpawnResult::Denied { reason, .. } = &r {
+                    if is_transport_deny(reason) {
+                        // The judge was down, not against it: keep the window
+                        // the first failure opened, never extend it.
+                        let until = retry
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .filter(|st| st.until > when)
+                            .map_or(when + RETRY_WINDOW, |st| st.until);
+                        let phase = if was_retried { "still down" } else { "armed" };
+                        if let Some(slot) = retry.get_mut(i) {
+                            *slot = Some(Retry { next_at: when + RETRY_EVERY, until });
+                        }
+                        let _ = orch
+                            .store
+                            .audit("control", None, "schedule.retry", json!({ "template": e.schedule.template, "phase": phase, "until": until.to_string(), "reason": reason }))
+                            .await;
+                        continue;
+                    }
+                    // A rule or the judge itself refused: a decision, so a
+                    // pending retry ends here.
+                    if was_retried {
+                        if let Some(slot) = retry.get_mut(i) {
+                            *slot = None;
+                        }
+                        let _ = orch.store.audit("control", None, "schedule.retry_stopped", json!({ "template": e.schedule.template, "reason": reason })).await;
+                    }
+                } else {
+                    spawned += 1;
+                    if was_retried {
+                        if let Some(slot) = retry.get_mut(i) {
+                            *slot = None;
+                        }
+                        let _ = orch.store.audit("control", None, "schedule.retry_ok", json!({ "template": e.schedule.template })).await;
+                    }
+                }
                 let _ = orch.store.audit("control", None, "schedule.spawn", json!({ "template": e.schedule.template, "result": format!("{r:?}").chars().take(120).collect::<String>() })).await;
             }
             Err(err) => {
@@ -200,7 +291,6 @@ pub async fn tick(orch: &Arc<Orchestrator>, caller: &CallerConfig, entries: &mut
             }
         }
     }
-    let _ = OffsetDateTime::now_utc();
     spawned
 }
 
@@ -244,6 +334,23 @@ mod tests {
         for bad in ["* * * *", "60 * * * *", "* 24 * * *", "*/0 * * * *", "x * * * *"] {
             assert!(Parsed::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_transport_denials_are_retried() {
+        assert!(is_transport_deny("L2: transport: guard unavailable: HTTP 502 Bad Gateway (fail closed)"));
+        assert!(is_transport_deny("L2: transport: guard unavailable: HTTP 503 Service Unavailable (fail closed)"));
+        // An unparseable reply carries the same tag in `combine` (no usable
+        // verdict either way), so it is retried too — never a semantic refusal.
+        assert!(is_transport_deny("L2: transport: unparseable guard reply (fail closed)"));
+        // A judge verdict and an L1 rule are decisions, never retried.
+        // Measured 2026-12-31/2027-01-01: eight nightly spawns were lost for
+        // good when the model upstream rate-limited the judge — the same tag
+        // the history window already uses to separate "judge was down" from
+        // "judge refused".
+        assert!(!is_transport_deny("L2: the ask is off-policy"));
+        assert!(!is_transport_deny("L1: task-text"));
+        assert!(!is_transport_deny("L1: concurrency-limit"));
     }
 
     #[test]

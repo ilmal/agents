@@ -37,6 +37,7 @@ fn skills_root_missing(cfg: &Config) -> bool {
     cfg.skills_dir.as_ref().is_some_and(|p| !p.exists())
 }
 
+#[allow(clippy::too_many_lines)] // one linear startup path; splitting hides the order of setup
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // `agents-control migrate OWNER_URL_FILE`: apply migrations as the
     // database owner, then exit. The server itself never migrates.
@@ -93,10 +94,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let sch = orch.clone();
         tokio::spawn(async move {
             let mut last = vec![None; entries.len()];
+            let mut retry = vec![None; entries.len()];
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
             loop {
                 tick.tick().await;
-                let n = agents_control::schedule::tick(&sch, &caller, &mut entries, time::OffsetDateTime::now_utc(), &mut last).await;
+                let n = agents_control::schedule::tick(&sch, &caller, &mut entries, time::OffsetDateTime::now_utc(), &mut last, &mut retry).await;
                 if n > 0 {
                     tracing::info!(spawned = n, "scheduled spawns");
                 }

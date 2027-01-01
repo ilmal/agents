@@ -11,6 +11,7 @@ use agents_control::api::{router, AppState};
 use agents_control::config::{CallerConfig, Config, GuardConfig, SpawnerMode};
 use agents_control::guard_client::Guard;
 use agents_control::orchestrator::{Orchestrator, OrchestratorError, SpawnResult};
+use agents_control::schedule::{self, Schedule};
 use agents_control::spawner::Spawner;
 use agents_control::store::Store;
 use agents_core::ids::{CallerId, EgressTarget, TemplateId};
@@ -19,17 +20,21 @@ use agents_core::policy::{CallerPolicy, ClusterCaps, TemplateAllow};
 use agents_core::render::{EgressPeer, RenderConfig};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 struct FakeJudge {
     verdict: Mutex<String>,
+    /// When non-zero, every judge call answers this HTTP status: the judge is
+    /// unreachable, the transport path.
+    status: Mutex<u16>,
     calls: AtomicUsize,
 }
 
 async fn fake_judge() -> (String, Arc<FakeJudge>) {
-    let j = Arc::new(FakeJudge { verdict: Mutex::new("allow".into()), calls: AtomicUsize::new(0) });
+    let j = Arc::new(FakeJudge { verdict: Mutex::new("allow".into()), status: Mutex::new(0), calls: AtomicUsize::new(0) });
     let jj = j.clone();
     let app = axum::Router::new().route(
         "/v1/messages",
@@ -39,10 +44,15 @@ async fn fake_judge() -> (String, Arc<FakeJudge>) {
                 j.calls.fetch_add(1, Ordering::SeqCst);
                 // The data must arrive as the user turn, never as the system prompt.
                 assert!(body["system"].as_str().unwrap().starts_with("You are a security reviewer"));
+                let status = *j.status.lock().unwrap();
+                if status != 0 {
+                    return (StatusCode::from_u16(status).unwrap(), "judge down").into_response();
+                }
                 let v = j.verdict.lock().unwrap().clone();
                 axum::Json(serde_json::json!({
                     "content": [{"type": "text", "text": format!("{{\"verdict\":\"{v}\",\"reason\":\"test says {v}\"}}")}]
                 }))
+                .into_response()
             }
         }),
     );
@@ -549,4 +559,102 @@ async fn read_all_sees_everything_and_changes_nothing() {
         w.orch.store.agent(&agent_id).await.unwrap().unwrap().status,
         "running"
     );
+}
+
+fn nightly(cron: &str) -> Vec<schedule::Entry> {
+    schedule::parse_all(&[Schedule {
+        template: TemplateId::new("docs-summarizer").unwrap(),
+        task: serde_json::json!({"goal": "nightly summary"}),
+        cron: cron.into(),
+    }])
+    .unwrap()
+}
+
+fn when(s: &str) -> time::OffsetDateTime {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).unwrap()
+}
+
+#[tokio::test]
+async fn a_transport_denied_schedule_retries_until_the_judge_returns() {
+    let Some(w) = world(true).await else { return };
+    let op = &w.cfg.callers[0];
+    let mut entries = nightly("10 2 * * *");
+    let n = entries.len();
+    let mut last = vec![None; n];
+    let mut retry = vec![None; n];
+    let no_agents = || async { w.orch.store.agents(None, 100).await.unwrap().is_empty() };
+
+    // The judge is down at the 02:10 fire: denied fail-closed, a retry is
+    // armed, and nothing was spawned.
+    *w.judge.status.lock().unwrap() = 502;
+    let spawned = schedule::tick(&w.orch, op, &mut entries, when("2027-01-01T02:10:00Z"), &mut last, &mut retry).await;
+    assert_eq!(spawned, 0);
+    assert!(retry[0].is_some(), "a transport denial must arm a retry");
+    assert!(no_agents().await);
+
+    // Before the next re-attempt is due: nothing fires, no judge traffic.
+    let calls = w.judge.calls.load(Ordering::SeqCst);
+    schedule::tick(&w.orch, op, &mut entries, when("2027-01-01T02:12:00Z"), &mut last, &mut retry).await;
+    assert_eq!(w.judge.calls.load(Ordering::SeqCst), calls, "a tick between re-attempts must not call the judge");
+
+    // The judge recovers: the next re-attempt spawns, and the retry stands down.
+    *w.judge.status.lock().unwrap() = 0;
+    let spawned = schedule::tick(&w.orch, op, &mut entries, when("2027-01-01T02:16:00Z"), &mut last, &mut retry).await;
+    assert_eq!(spawned, 1);
+    assert!(retry[0].is_none(), "a successful retry must clear the state");
+    assert_eq!(w.orch.store.agents(None, 100).await.unwrap().len(), 1);
+    let audited = w.orch.store.audit_all().await.unwrap();
+    assert!(audited.iter().any(|e| e.event == "schedule.retry" && e.detail["phase"] == "armed"), "{audited:?}");
+    assert!(audited.iter().any(|e| e.event == "schedule.retry_ok"), "{audited:?}");
+    agents_core::audit::verify(&audited).unwrap();
+}
+
+#[tokio::test]
+async fn a_judge_refusal_is_never_retried() {
+    let Some(w) = world(true).await else { return };
+    let op = &w.cfg.callers[0];
+    *w.judge.verdict.lock().unwrap() = "deny".into();
+    let mut entries = nightly("10 2 * * *");
+    let n = entries.len();
+    let mut last = vec![None; n];
+    let mut retry = vec![None; n];
+
+    let spawned = schedule::tick(&w.orch, op, &mut entries, when("2027-01-01T02:10:00Z"), &mut last, &mut retry).await;
+    assert_eq!(spawned, 0);
+    assert!(retry[0].is_none(), "a judge verdict is a decision, never retried");
+    assert!(w.orch.store.agents(None, 100).await.unwrap().is_empty());
+    // The same minute never fires twice.
+    schedule::tick(&w.orch, op, &mut entries, when("2027-01-01T02:10:40Z"), &mut last, &mut retry).await;
+    assert_eq!(w.judge.calls.load(Ordering::SeqCst), 1);
+    let audited = w.orch.store.audit_all().await.unwrap();
+    assert!(audited.iter().all(|e| e.event != "schedule.retry"), "{audited:?}");
+}
+
+#[tokio::test]
+async fn a_retry_window_expires_and_stands_down() {
+    let Some(w) = world(true).await else { return };
+    let op = &w.cfg.callers[0];
+    *w.judge.status.lock().unwrap() = 502;
+    let mut entries = nightly("10 2 * * *");
+    let n = entries.len();
+    let mut last = vec![None; n];
+    let mut retry = vec![None; n];
+
+    schedule::tick(&w.orch, op, &mut entries, when("2027-01-01T02:10:00Z"), &mut last, &mut retry).await;
+    assert!(retry[0].is_some());
+    // A second denial keeps the original window instead of extending it.
+    schedule::tick(&w.orch, op, &mut entries, when("2027-01-01T02:16:00Z"), &mut last, &mut retry).await;
+    assert!(retry[0].is_some());
+    let audited = w.orch.store.audit_all().await.unwrap();
+    assert!(audited.iter().any(|e| e.event == "schedule.retry" && e.detail["phase"] == "still down"), "{audited:?}");
+
+    // Past the window's end the entry stands down: no more attempts even
+    // though an extended window would still be live.
+    let calls = w.judge.calls.load(Ordering::SeqCst);
+    schedule::tick(&w.orch, op, &mut entries, when("2027-01-01T03:15:00Z"), &mut last, &mut retry).await;
+    assert!(retry[0].is_none(), "an expired window must be dropped");
+    assert_eq!(w.judge.calls.load(Ordering::SeqCst), calls);
+    assert!(w.orch.store.agents(None, 100).await.unwrap().is_empty());
+    let audited = w.orch.store.audit_all().await.unwrap();
+    assert!(audited.iter().any(|e| e.event == "schedule.retry_stopped"), "{audited:?}");
 }
