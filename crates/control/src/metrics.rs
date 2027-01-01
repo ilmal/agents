@@ -46,7 +46,7 @@ const OVERFLOW: &str = "other";
 /// is deliberately absent.
 pub const LABEL_NAMES: &[&str] = &[
     "service", "method", "route", "status", "template", "tier", "outcome", "layer", "reason", "check", "kind", "verdict", "decision",
-    "level", "sensitivity", "source", "action", "result", "version",
+    "level", "sensitivity", "source", "action", "result", "version", "phase",
 ];
 
 /// Names that must never be a label: unbounded, or they would leak what one
@@ -78,6 +78,20 @@ pub mod reason {
     pub const STALE_TEMPLATE: &str = "stale-template";
     /// L1 refused but no check was named.
     pub const L1_UNKNOWN: &str = "unspecified";
+}
+
+/// Phases of the scheduler's retry of a transport-denied spawn.
+pub mod retry_phase {
+    /// The first denial opened the retry window.
+    pub const ARMED: &str = "armed";
+    /// A later denial inside the same window.
+    pub const STILL_DOWN: &str = "still-down";
+    /// A re-attempt spawned the agent: the window closed with success.
+    pub const OK: &str = "ok";
+    /// A decision (judge verdict or L1 rule) ended the window early.
+    pub const STOPPED: &str = "stopped";
+    /// The window ran out: the scheduled run is lost for the day.
+    pub const EXPIRED: &str = "expired";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +143,11 @@ pub const DEFS: &[Def] = &[
     ),
     counter("agents_l1_check_failures_total", "Failed L1 checks. One request can fail several.", &["check"]),
     counter("agents_launch_failures_total", "Allowed spawns whose pod could not be created.", &["reason"]),
+    counter(
+        "agents_schedule_retries_total",
+        "Scheduled spawns re-attempted after a transport denial, by phase.",
+        &["template", "phase"],
+    ),
     counter("agents_guard_verdicts_total", "L2 judge verdicts.", &["kind", "verdict"]),
     counter(
         "agents_guard_failures_total",
@@ -587,6 +606,12 @@ impl Metrics {
     /// An allowed spawn whose pod could not be created.
     pub fn launch_failed(&self, why: &'static str) {
         self.reg.add("agents_launch_failures_total", &[why], 1);
+    }
+
+    /// A scheduler re-attempt of a transport-denied spawn reached one of its
+    /// phases. `template` is config-derived, so its label value is bounded.
+    pub fn schedule_retry(&self, template: &str, phase: &'static str) {
+        self.reg.add("agents_schedule_retries_total", &[template, phase], 1);
     }
 
     /// A finished judge call: its verdict or why there was none, and how long it took.

@@ -607,6 +607,9 @@ async fn a_transport_denied_schedule_retries_until_the_judge_returns() {
     assert!(audited.iter().any(|e| e.event == "schedule.retry" && e.detail["phase"] == "armed"), "{audited:?}");
     assert!(audited.iter().any(|e| e.event == "schedule.retry_ok"), "{audited:?}");
     agents_core::audit::verify(&audited).unwrap();
+    let reg = w.orch.store.metrics().registry();
+    assert_eq!(reg.counter_value("agents_schedule_retries_total", &["docs-summarizer", "armed"]), 1);
+    assert_eq!(reg.counter_value("agents_schedule_retries_total", &["docs-summarizer", "ok"]), 1);
 }
 
 #[tokio::test]
@@ -628,6 +631,36 @@ async fn a_judge_refusal_is_never_retried() {
     assert_eq!(w.judge.calls.load(Ordering::SeqCst), 1);
     let audited = w.orch.store.audit_all().await.unwrap();
     assert!(audited.iter().all(|e| e.event != "schedule.retry"), "{audited:?}");
+}
+
+#[tokio::test]
+async fn a_retry_stands_down_when_the_template_ran_another_way() {
+    let Some(w) = world(true).await else { return };
+    let op = &w.cfg.callers[0];
+    let mut entries = nightly("10 2 * * *");
+    let n = entries.len();
+    let mut last = vec![None; n];
+    let mut retry = vec![None; n];
+
+    // Arm the retry with the judge down at the 02:10 fire.
+    *w.judge.status.lock().unwrap() = 502;
+    schedule::tick(&w.orch, op, &mut entries, when("2027-01-01T02:10:00Z"), &mut last, &mut retry).await;
+    assert!(retry[0].is_some());
+
+    // The template runs through some other path: a plain user spawn.
+    *w.judge.status.lock().unwrap() = 0;
+    let r = w.orch.spawn(op, req("docs-summarizer")).await.unwrap();
+    assert!(matches!(r, SpawnResult::Spawned { .. }), "{r:?}");
+
+    // The next re-attempt sees the recent run, spawns nothing, and stands down.
+    let calls = w.judge.calls.load(Ordering::SeqCst);
+    let spawned = schedule::tick(&w.orch, op, &mut entries, when("2027-01-01T02:16:00Z"), &mut last, &mut retry).await;
+    assert_eq!(spawned, 0);
+    assert!(retry[0].is_none(), "the nightly run happened another way: no re-attempt");
+    assert_eq!(w.judge.calls.load(Ordering::SeqCst), calls, "the skip happens before any judge call");
+    assert_eq!(w.orch.store.agents(None, 100).await.unwrap().len(), 1, "no second agent");
+    let reg = w.orch.store.metrics().registry();
+    assert_eq!(reg.counter_value("agents_schedule_retries_total", &["docs-summarizer", "stopped"]), 1);
 }
 
 #[tokio::test]
@@ -657,4 +690,8 @@ async fn a_retry_window_expires_and_stands_down() {
     assert!(w.orch.store.agents(None, 100).await.unwrap().is_empty());
     let audited = w.orch.store.audit_all().await.unwrap();
     assert!(audited.iter().any(|e| e.event == "schedule.retry_stopped"), "{audited:?}");
+    let reg = w.orch.store.metrics().registry();
+    assert_eq!(reg.counter_value("agents_schedule_retries_total", &["docs-summarizer", "armed"]), 1);
+    assert_eq!(reg.counter_value("agents_schedule_retries_total", &["docs-summarizer", "still-down"]), 1);
+    assert_eq!(reg.counter_value("agents_schedule_retries_total", &["docs-summarizer", "expired"]), 1);
 }

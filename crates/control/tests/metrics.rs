@@ -15,8 +15,8 @@ use agents_control::config::{CallerConfig, Config, GuardConfig, SpawnerMode};
 use agents_control::gateway::GatewayConfig;
 use agents_control::guard_client::Guard;
 use agents_control::metrics::{
-    classify_l2, scrape_router, verify_audit_once, Decision, GuardKind, Layer, Metrics, Registry, StoreSnapshot, CONTENT_TYPE, DEFS,
-    FORBIDDEN_LABEL_NAMES, LABEL_NAMES,
+    classify_l2, retry_phase, scrape_router, verify_audit_once, Decision, GuardKind, Layer, Metrics, Registry, StoreSnapshot,
+    CONTENT_TYPE, DEFS, FORBIDDEN_LABEL_NAMES, LABEL_NAMES,
 };
 use agents_control::orchestrator::{Orchestrator, SpawnResult};
 use agents_control::spawner::Spawner;
@@ -44,6 +44,7 @@ fn everything() -> Metrics {
     m.spawn_decision(Decision::Denied, Layer::L1, "rate-limit", "docs-summarizer", "low");
     m.l1_check_failed("rate-limit");
     m.launch_failed("apply");
+    m.schedule_retry("docs-summarizer", retry_phase::ARMED);
     m.guard_call(GuardKind::Spawn, Ok(Verdict::Allow), Some(Duration::from_millis(900)));
     m.guard_call(GuardKind::Tool, Err("timeout"), Some(Duration::from_secs(30)));
     m.approval_decided("spawn", "critical", true, 42.0);
@@ -81,6 +82,7 @@ fn exposition_follows_the_text_format() {
     assert_eq!(value(&samples, "agents_by_status", &[("status", "running")]), 2.0);
     assert_eq!(find(&samples, "agents_by_status", &[("status", "done")]).map(|s| s.value), Some(0.0), "an empty status is zero, not missing");
     assert_eq!(value(&samples, "agents_guard_failures_total", &[("kind", "tool"), ("reason", "timeout")]), 1.0);
+    assert_eq!(value(&samples, "agents_schedule_retries_total", &[("template", "docs-summarizer"), ("phase", "armed")]), 1.0);
     assert_eq!(value(&samples, "agents_gateway_llm_tokens_total", &[("template", "docs-summarizer")]), 50.0);
 }
 

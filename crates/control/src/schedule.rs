@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::CallerConfig;
+use crate::metrics::retry_phase;
 use crate::orchestrator::{Orchestrator, SpawnResult};
 
 /// One scheduled agent.
@@ -198,6 +199,7 @@ pub async fn tick(
     let dom = u32::from(when.day());
     let month = u32::from(u8::from(when.month()));
     let dow = u32::from(when.weekday().number_days_from_sunday());
+    let metrics = orch.store.metrics();
     let mut spawned = 0;
     for (i, e) in entries.iter().enumerate() {
         // An expired window means the nightly run is lost: say so once and
@@ -211,6 +213,7 @@ pub async fn tick(
                 .store
                 .audit("control", None, "schedule.retry_stopped", json!({ "template": e.schedule.template, "reason": format!("retry window expired at {}", r.until) }))
                 .await;
+            metrics.schedule_retry(e.schedule.template.as_str(), retry_phase::EXPIRED);
         }
         let fires_now = e.parsed.fires(minute, hour, dom, month, dow) && last.get(i).copied().flatten() != Some(minute_floor);
         let retrying = matches!(retry.get(i), Some(Some(r)) if when >= r.next_at && when <= r.until);
@@ -233,6 +236,7 @@ pub async fn tick(
                     *slot = None;
                 }
                 let _ = orch.store.audit("control", None, "schedule.retry_stopped", json!({ "template": e.schedule.template, "reason": "template ran in the last 30 minutes" })).await;
+                metrics.schedule_retry(e.schedule.template.as_str(), retry_phase::STOPPED);
             }
             continue;
         }
@@ -258,6 +262,7 @@ pub async fn tick(
                             .filter(|st| st.until > when)
                             .map_or(when + RETRY_WINDOW, |st| st.until);
                         let phase = if was_retried { "still down" } else { "armed" };
+                        metrics.schedule_retry(e.schedule.template.as_str(), if was_retried { retry_phase::STILL_DOWN } else { retry_phase::ARMED });
                         if let Some(slot) = retry.get_mut(i) {
                             *slot = Some(Retry { next_at: when + RETRY_EVERY, until });
                         }
@@ -274,6 +279,7 @@ pub async fn tick(
                             *slot = None;
                         }
                         let _ = orch.store.audit("control", None, "schedule.retry_stopped", json!({ "template": e.schedule.template, "reason": reason })).await;
+                        metrics.schedule_retry(e.schedule.template.as_str(), retry_phase::STOPPED);
                     }
                 } else {
                     spawned += 1;
@@ -282,6 +288,7 @@ pub async fn tick(
                             *slot = None;
                         }
                         let _ = orch.store.audit("control", None, "schedule.retry_ok", json!({ "template": e.schedule.template })).await;
+                        metrics.schedule_retry(e.schedule.template.as_str(), retry_phase::OK);
                     }
                 }
                 let _ = orch.store.audit("control", None, "schedule.spawn", json!({ "template": e.schedule.template, "result": format!("{r:?}").chars().take(120).collect::<String>() })).await;
